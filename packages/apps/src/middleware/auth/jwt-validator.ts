@@ -146,7 +146,7 @@ export class JwtValidator {
           }
           const loginEndpoint = this.options.loginEndpoint ?? 'https://login.microsoftonline.com';
           this.jwksCache.set(`${this.options.tenantId}`, jwksRsa({
-            jwksUri: `${loginEndpoint}/${this.options.tenantId}/discovery/v2.0/keys`,
+            jwksUri: `${loginEndpoint}/${encodeURIComponent(`${this.options.tenantId}`)}/discovery/v2.0/keys`,
           }));
 
           return this.jwksCache.get(`${this.options.tenantId}`)!;

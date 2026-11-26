@@ -858,6 +858,20 @@ describe('JwtValidator', () => {
       });
     });
 
+    it('should encode the tenant ID so it cannot change the JWKS URI path or query', async () => {
+      const validator = new JwtValidator({
+        clientId: mockClientId,
+        tenantId: 'attacker/discovery/v2.0/keys?appid=attacker-app#',
+        jwksUriOptions: { type: 'tenantId' }
+      }, mockLogger as any);
+
+      await validator.validateAccessToken(validToken);
+
+      expect(jwksRsa).toHaveBeenCalledWith({
+        jwksUri: 'https://login.microsoftonline.com/attacker%2Fdiscovery%2Fv2.0%2Fkeys%3Fappid%3Dattacker-app%23/discovery/v2.0/keys'
+      });
+    });
+
     it('should use loginEndpoint for issuer prefix validation with allowedTenantIds', async () => {
       const govTenantId = 'gov-tenant-123';
       const govIssuer = `https://login.microsoftonline.us/${govTenantId}/v2.0`;

@@ -7,6 +7,7 @@ import { JwtValidator, decodeJwtPayload } from './jwt-validator';
 
 const MAX_ENTRA_VALIDATOR_CACHE_SIZE = 100;
 const ENTRA_V1_ISSUER_PREFIX = 'https://sts.windows.net/';
+const TENANT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * App ID of the Agent 365 platform.
@@ -110,6 +111,17 @@ export class InboundActivityTokenValidator {
     const tenantId = unverifiedPayload?.tid;
     if (!tenantId || typeof tenantId !== 'string') {
       throw new Error('Entra inbound token is missing tid');
+    }
+    // tid is unverified here and selects the signing keys, so it must not be able to alter the JWKS URL.
+    if (!TENANT_ID_PATTERN.test(tenantId)) {
+      throw new Error('Entra inbound token tid is not a valid tenant ID');
+    }
+    const allowedIssuers = [
+      `${this.cloud.loginEndpoint}/${tenantId}/v2.0`,
+      `${ENTRA_V1_ISSUER_PREFIX}${tenantId}/`,
+    ];
+    if (!allowedIssuers.includes(unverifiedPayload?.iss as string)) {
+      throw new Error('Entra inbound token issuer does not match its tenant');
     }
 
     const validator = this.getEntraValidator(tenantId);
