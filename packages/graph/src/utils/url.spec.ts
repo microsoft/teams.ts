@@ -128,7 +128,7 @@ describe('getInjectedUrl', () => {
     ['x?y', '/users/x%3Fy'],
     ['a/b', '/users/a%2Fb'],
     ['50%', '/users/50%25'],
-    ["$&$'", '/users/%24%26%24\''],
+    ['$&$\'', '/users/%24%26%24\''],
   ])('should encode reserved characters in path parameter %s', (value, expected) => {
     const result = getInjectedUrl('/users/{id}', { path: ['id'] }, { id: value });
 
