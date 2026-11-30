@@ -123,6 +123,18 @@ describe('getInjectedUrl', () => {
     expect(result).toBe('/users/john@contoso.com');
   });
 
+  it.each([
+    ['john_contoso.com#EXT#@fabrikam.onmicrosoft.com', '/users/john_contoso.com%23EXT%23@fabrikam.onmicrosoft.com'],
+    ['x?y', '/users/x%3Fy'],
+    ['a/b', '/users/a%2Fb'],
+    ['50%', '/users/50%25'],
+    ["$&$'", '/users/%24%26%24\''],
+  ])('should encode reserved characters in path parameter %s', (value, expected) => {
+    const result = getInjectedUrl('/users/{id}', { path: ['id'] }, { id: value });
+
+    expect(result).toBe(expected);
+  });
+
   it('should filter out undefined query parameter values', () => {
     const url = '/users';
     const params: ParamDefs = {
