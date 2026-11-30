@@ -38,8 +38,8 @@
     "@microsoft/teams.apps": "*"
   },
   "peerDependencies": {
-    "@microsoft/agents-activity": "^1.10.2",
-    "@microsoft/agents-hosting": "^1.10.2"
+    "@microsoft/agents-activity": "^1.5.0",
+    "@microsoft/agents-hosting": "^1.5.0"
   },
   "devDependencies": {
     "@microsoft/agents-activity": "^1.10.2",
