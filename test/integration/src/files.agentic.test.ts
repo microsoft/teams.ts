@@ -4,7 +4,7 @@
  * On an agentic user's turn, a file is read through Graph as the agentic user via its `contentUrl`, in personal, group
  * chat and channel scope, and its download URL is never fetched. A file with no `contentUrl` is refused before any
  * request. A turn marked as an agentic user's but missing an ID fails closed rather than reading as the bot. On any
- * other turn, including an agent instance's with no user, a file with only a `contentUrl` is never read through Graph:
+ * other turn, including an agentic app instance's with no user, a file with only a `contentUrl` is never read through Graph:
  * it isn't listed, and reading it throws before any request.
  *
  * A bot turn reads the written file's real SharePoint download URL, which Graph returns for it, with no token. This is
@@ -13,7 +13,7 @@
  * The file is one the setup writes to the agentic user's own drive, or the one `TEST_FILE_CONTENT_URL` names. It isn't
  * a Teams attachment, because no automated route mints one. These must never be described as end-to-end file receive.
  *
- * Two tests run the turn through a real app built with the blueprint's credentials, so the app picks the identity and
+ * Two tests run the turn through a real app built with the app's credentials, so the app picks the identity and
  * gets its token itself. The app reads through its cloud's Graph host, so these fail when `TEST_GRAPH_BASEURL` names a
  * different one.
  *
@@ -45,7 +45,7 @@ import { selectFilesCredential } from '@microsoft/teams.apps/dist/files-credenti
 import { createTestApp } from '@microsoft/teams.apps/dist/test-utils';
 import { TokenManager } from '@microsoft/teams.apps/dist/token-manager';
 
-// The blueprint's credentials and the agentic user to read as, under the names `fixture.ts` uses.
+// The app's credentials and the agentic user to read as, under the names `fixture.ts` uses.
 const clientId = process.env['AZURE_CLIENT_ID'];
 const clientSecret = process.env['AZURE_CLIENT_SECRET'];
 const tenantId = process.env['AZURE_TENANT_ID'];
@@ -71,7 +71,7 @@ const log = new ConsoleLogger('files.agentic.test');
 // The app passes its shared HTTP client to every download. Without one there's no transport.
 const http = new HttpClient();
 
-// The blueprint's token manager, which the setup and the selected credential share.
+// The app's token manager, which the setup and the selected credential share.
 let tokens: TokenManager | undefined;
 
 /** What the setup found. When there's no file to read, `unavailableReason` says why. */
@@ -396,7 +396,7 @@ function agenticCredential() {
   return { credential: selected.credential!, requests: selected.requests };
 }
 
-/** A SharePoint credential that records each request. An agentic turn must never use it. */
+/** A SharePoint credential that records each request. An agentic user's turn must never use it. */
 function recordingSharePointCredential() {
   const requests: { scope: string; tenantId: string }[] = [];
   const credential: SharePointCredential = {
@@ -425,8 +425,8 @@ async function drain(opened: OpenedFileStream): Promise<Buffer> {
 const SERVICE_URL = 'https://service.invalid/teams';
 
 /**
- * A turn to the agent instance in a personal chat, with one file at the setup's `contentUrl`. With `user`, it's that
- * agentic user's turn. Without one, it's the agent instance acting as itself.
+ * A turn to the agentic app instance in a personal chat, with one file at the setup's `contentUrl`. With `user`, it's that
+ * agentic user's turn. Without one, it's the agentic app instance acting as itself.
  */
 function agenticTurn(user: string | undefined, content: object): IMessageActivity {
   return new MessageActivity('here is the file')
@@ -435,7 +435,7 @@ function agenticTurn(user: string | undefined, content: object): IMessageActivit
       id: 'agent-id',
       name: 'Agent',
       role: user ? 'agenticUser' : 'agenticAppInstance',
-      // An agentic user's turn needs no blueprint ID. The agent instance needs one to be an agentic identity.
+      // An agentic user's turn needs no blueprint ID. An agentic app instance needs one for the SDK to build its AgenticIdentity.
       agenticAppBlueprintId: user ? undefined : clientId!,
       agenticAppId,
       agenticUserId: user,
@@ -455,7 +455,7 @@ function agenticTurn(user: string | undefined, content: object): IMessageActivit
 }
 
 /**
- * Run `turn` through a real app with the blueprint's credentials, and download its file in the message handler. Counts
+ * Run `turn` through a real app with the app's credentials, and download its file in the message handler. Counts
  * the requests the app sends. Throws when the app reads through a different Graph host from the setup's.
  */
 async function downloadThroughApp(turn: IMessageActivity) {
@@ -552,7 +552,7 @@ describeIfConfigured('Files on an agentic user\'s turn', () => {
       expect(opened.sourceUrl).toContain('/v1.0/shares/u!');
       expect(opened.sourceUrl).toMatch(/\/driveItem\/content$/);
       expect(graphCredential.requests).toEqual({ agentic: 1 });
-      // The bot's SharePoint token is never requested on an agentic turn.
+      // The bot's SharePoint token is never requested on an agentic user's turn.
       expect(sharePointCredential.requests).toEqual([]);
 
       if (setup.seededBytes) {
@@ -662,10 +662,10 @@ describeIfConfigured('Files on an agentic user\'s turn', () => {
     expect(sharePointCredential.requests).toEqual([]);
   });
 
-  it('gives an agent instance with no user no credential, so it never reads the file as the agentic user', async () => {
+  it('gives an agentic app instance with no user no credential, so it never reads the file as the agentic user', async () => {
     requireFile();
 
-    // The same agent instance acting as itself, with no user. It has no Graph token of its own, and the app's token
+    // The same agentic app instance acting as itself, with no user. It has no Graph token of its own, and the app's token
     // would read as a different identity.
     const selected = selectedCredential(
       { role: 'agenticAppInstance', agenticAppId, tenantId },
@@ -721,7 +721,7 @@ describeIfConfigured('Files on an agentic user\'s turn', () => {
     log.info(`an agentic user's turn read ${bytes.length} bytes through the app`);
   });
 
-  it('does not list the file on an agent instance\'s turn with no user, and sends nothing', async () => {
+  it('does not list the file on an agentic app instance\'s turn with no user, and sends nothing', async () => {
     requireFile();
 
     // Not an agentic user's turn, so the file is read only from a download URL, and this one has none.

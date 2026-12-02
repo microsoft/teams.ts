@@ -682,12 +682,12 @@ describe('file download and getAppToken telemetry', () => {
       ]);
     });
 
-    it('sends a pre-authorized URL without a token on an agentic identity\'s turn', async () => {
+    it('sends a pre-authorized URL without a token when the agentic recipient has no agentic app ID', async () => {
       const { fetch, calls } = fakeFetch();
 
       expect(await download({ downloadUrl: PRE_AUTHORIZED_URL }, { fetch, agenticTurn: true })).toBeUndefined();
 
-      const attributes = requestAttributes({ reason: 'agentic_identity', kind: 'none', preAuthorized: true });
+      const attributes = requestAttributes({ reason: 'unexpected_activity', kind: 'none', preAuthorized: true });
       expect(calls).toEqual([{ url: PRE_AUTHORIZED_URL, authorization: undefined }]);
       expect((await finishedSpans()).map(summary)).toEqual([downloadSpan(attributes)]);
       expect(await points(DOWNLOAD_COUNTER)).toEqual([{ attributes, value: 1 }]);
@@ -768,7 +768,7 @@ describe('file download and getAppToken telemetry', () => {
 
       expect(token).not.toHaveBeenCalled();
       expect((await finishedSpans()).map(summary)).toEqual([
-        downloadSpan(requestAttributes({ reason: 'no_tenant', preAuthorized: true })),
+        downloadSpan(requestAttributes({ reason: 'unexpected_activity', preAuthorized: true })),
       ]);
     });
 
@@ -784,7 +784,7 @@ describe('file download and getAppToken telemetry', () => {
         kind: string;
         outbound: Array<ReturnType<typeof outboundSpan>>;
       }> = [
-        { name: 'the turn is from an agentic identity', agenticTurn: true, reason: 'agentic_identity', kind: 'none', outbound: [] },
+        { name: 'the agentic recipient has no agentic app ID', agenticTurn: true, reason: 'unexpected_activity', kind: 'none', outbound: [] },
         { name: 'there\'s no credential on a bot turn', reason: 'no_credential', kind: 'none', outbound: [] },
         {
           name: 'the SharePoint credential is none',
@@ -797,7 +797,7 @@ describe('file download and getAppToken telemetry', () => {
           name: 'neither the attachment nor the conversation has a tenant',
           target: { tenantId: undefined },
           credential: () => sharePointCredential(tokenReturning(TOKENS.certificate), { conversationTenantId: undefined }),
-          reason: 'no_tenant',
+          reason: 'unexpected_activity',
           kind: 'certificate',
           outbound: [],
         },
@@ -1011,6 +1011,7 @@ describe('file download and getAppToken telemetry', () => {
         tenantId: CONVERSATION_TENANT,
         credentialKind: tokenManager.sharePointCredentialKind,
         getSharePointToken: (scope, tenantId) => tokenManager.getSharePointToken(scope, tenantId),
+        getAgenticSharePointToken: (scope, agenticAppId, tenantId) => tokenManager.getAgenticAppToken(scope, agenticAppId, tenantId),
       });
       return {
         tokenManager,

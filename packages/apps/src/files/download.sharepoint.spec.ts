@@ -311,33 +311,26 @@ describe('personal download URL with a SharePoint credential', () => {
     expect(recordTeamsBotApplicationException).not.toHaveBeenCalled();
   });
 
-  it('is stopped with a FileError and no request off Teams', async () => {
-    const { fetch, calls } = recordingFetch();
-
-    const error = await openFileStream(target('file-tenant'), { fetch, teamsTurn: false }).catch((err: unknown) => err);
-
-    // Not a problem with the bot's credential, so it's the base error rather than FileSharePointTokenError.
-    expect((error as object).constructor).toBe(FileError);
-    expect((error as Error).message).toContain('the turn isn\'t from Teams');
-    expect(calls).toEqual([]);
-    expect(spans[0].span.setAttributes).toHaveBeenCalledWith(
-      expect.objectContaining({ 'files.download.token': 'not_sent', 'files.download.no_token_reason': 'not_teams' })
-    );
-  });
-
-  it('still fetches a pre-authorized URL without a token off Teams', async () => {
+  it('still fetches a pre-authorized URL without a token for an unexpected activity, and records why', async () => {
     const { fetch, calls } = recordingFetch();
 
     await openFileStream(target('file-tenant', PRE_AUTHORIZED_URL), { fetch, teamsTurn: false });
 
     expect(calls).toEqual([{ url: PRE_AUTHORIZED_URL, authorization: undefined }]);
+    expect(spans[0].span.setAttributes).toHaveBeenCalledWith(
+      expect.objectContaining({
+        'files.download.token': 'not_sent',
+        'files.download.no_token_reason': 'unexpected_activity',
+        'files.download.stopped': false,
+      })
+    );
   });
 
   describe('a token whose audience is checked before it\'s sent', () => {
     const jwt = (claims: object) => `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
     const GRAPH_TOKEN = jwt({ aud: 'https://graph.microsoft.com' });
 
-    it('is never sent when it isn\'t for SharePoint, and the download stops before any request', async () => {
+    it('is never sent when it isn\'t for SharePoint, and the token request isn\'t counted as failed', async () => {
       const { fetch, calls } = recordingFetch();
 
       const error = await openFileStream(target('file-tenant', 'https://graph.microsoft.com/v1.0/me/drive/root/content'), {
@@ -345,15 +338,9 @@ describe('personal download URL with a SharePoint credential', () => {
         sharePointCredential: { token: async () => GRAPH_TOKEN },
       }).catch((err: unknown) => err);
 
-      // Not a problem with the bot's credential, so it's the base error rather than FileSharePointTokenError.
-      expect((error as object).constructor).toBe(FileError);
-      expect((error as Error).cause).toBeUndefined();
-      expect((error as Error).message).toContain('isn\'t on SharePoint or OneDrive');
+      expect(error).toMatchObject({ reason: 'unexpectedActivity' });
       expect(calls).toEqual([]);
       expect(authOutbound().span.setAttribute).toHaveBeenCalledWith('auth.token.result', 'none');
-      expect(spans[0].span.setAttributes).toHaveBeenCalledWith(
-        expect.objectContaining({ 'files.download.no_token_reason': 'not_sharepoint' })
-      );
     });
 
     it('isn\'t sent with a pre-authorized URL when it isn\'t for SharePoint', async () => {
@@ -398,29 +385,107 @@ describe('personal download URL with a SharePoint credential', () => {
     const NO_CREDENTIAL: SharePointCredential = { kind: 'none', token: async () => SP_TOKEN };
     const failure = new Error('AADSTS7000229: The client application is missing service principal in the tenant.');
 
-    it.each<[string, OpenFileStreamOptions, string | undefined, FileSharePointTokenReason, unknown]>([
-      ['the bot has no SharePoint credential', { sharePointCredential: NO_CREDENTIAL }, 'file-tenant', 'noCredential', undefined],
-      ['the turn is from an agentic identity, which has no SharePoint credential', { agenticTurn: true }, 'file-tenant', 'agenticIdentity', undefined],
-      ['it\'s built directly without a credential on a bot turn', {}, 'file-tenant', 'noCredential', undefined],
-      ['neither the attachment nor the conversation has a tenant', { sharePointCredential: { token: async () => SP_TOKEN } }, undefined, 'noTenant', undefined],
-      ['the token request fails', { sharePointCredential: { token: async () => { throw failure; } } }, 'file-tenant', 'credentialFailed', failure],
-      ['the token request returns nothing', { sharePointCredential: { token: async () => undefined } }, 'file-tenant', 'credentialFailed', undefined],
+    const GRAPH_TOKEN = `e30.${Buffer.from(JSON.stringify({ aud: 'https://graph.microsoft.com' })).toString('base64url')}.sig`;
+
+    it.each<[string, OpenFileStreamOptions, string | undefined, FileSharePointTokenReason, string, string, unknown]>([
+      [
+        'the bot has no certificate, federated identity credential or managed identity',
+        { sharePointCredential: NO_CREDENTIAL },
+        'file-tenant',
+        'noCredential',
+        'cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads',
+        'no_credential',
+        undefined,
+      ],
+      [
+        'no SharePoint credential was passed on a Teams turn',
+        {},
+        'file-tenant',
+        'noCredential',
+        'cannot download file: no SharePoint credential was passed',
+        'no_credential',
+        undefined,
+      ],
+      [
+        'the token request fails',
+        { sharePointCredential: { token: async () => { throw failure; } } },
+        'file-tenant',
+        'credentialFailed',
+        'cannot download file: couldn\'t get a SharePoint token; see cause',
+        'credential_failed',
+        failure,
+      ],
+      [
+        'the token request returns nothing',
+        { sharePointCredential: { token: async () => undefined } },
+        'file-tenant',
+        'credentialFailed',
+        'cannot download file: couldn\'t get a SharePoint token; see cause',
+        'credential_failed',
+        undefined,
+      ],
       [
         'the token function\'s token was issued for a client secret',
         { sharePointCredential: { token: async () => { throw new ClientSecretSharePointTokenError(); } } },
         'file-tenant',
         'clientSecretToken',
+        'cannot download file: the token option returned a client-secret token, which SharePoint doesn\'t accept for downloads',
+        'client_secret_token',
         undefined,
       ],
-    ])('is stopped without a request when %s', async (_case, options, tenantId, reason, cause) => {
+      [
+        'the activity isn\'t from Teams',
+        { teamsTurn: false },
+        'file-tenant',
+        'unexpectedActivity',
+        'cannot download file: unexpected activity: not from Teams',
+        'unexpected_activity',
+        undefined,
+      ],
+      [
+        'the token shows the download URL isn\'t on SharePoint or OneDrive',
+        { sharePointCredential: { token: async () => GRAPH_TOKEN } },
+        'file-tenant',
+        'unexpectedActivity',
+        'cannot download file: unexpected activity: the download URL isn\'t on SharePoint or OneDrive',
+        'unexpected_activity',
+        undefined,
+      ],
+      [
+        'neither the attachment nor the conversation has a tenant',
+        { sharePointCredential: { token: async () => SP_TOKEN } },
+        undefined,
+        'unexpectedActivity',
+        'cannot download file: unexpected activity: no tenant ID',
+        'unexpected_activity',
+        undefined,
+      ],
+      [
+        'the agentic recipient has no agentic app ID',
+        { agenticTurn: true },
+        'file-tenant',
+        'unexpectedActivity',
+        'cannot download file: unexpected activity: agentic recipient has no agentic app ID',
+        'unexpected_activity',
+        undefined,
+      ],
+    ])('is stopped without a request when %s', async (_case, options, tenantId, reason, message, attribute, cause) => {
       const { fetch, calls } = recordingFetch();
 
       const error = await openFileStream(target(tenantId), { fetch, ...options }).catch((err: unknown) => err);
 
       expect(error).toBeInstanceOf(FileSharePointTokenError);
-      expect(error).toMatchObject({ name: 'FileSharePointTokenError', reason });
+      expect(error).toMatchObject({ name: 'FileSharePointTokenError', reason, message });
+      expect((error as Error).stack).toContain(message);
       expect((error as FileSharePointTokenError).cause).toBe(cause);
       expect(calls).toEqual([]);
+      expect(spans[0].span.setAttributes).toHaveBeenCalledWith(
+        expect.objectContaining({
+          'files.download.token': 'not_sent',
+          'files.download.no_token_reason': attribute,
+          'files.download.stopped': true,
+        })
+      );
     });
 
     it('records a stopped download with its no-token reason on the span and in the requests counter', async () => {
@@ -445,18 +510,6 @@ describe('personal download URL with a SharePoint credential', () => {
       expect(authOutbound().span.setAttribute).toHaveBeenCalledWith('auth.token.result', 'none');
       expect(recordTeamsBotApplicationException).toHaveBeenCalledTimes(1);
       expect(recordTeamsBotApplicationException).toHaveBeenCalledWith(spans[0].span, expect.any(FileSharePointTokenError));
-    });
-
-    it('says why there\'s no token and what to configure, never the URL or the tenant', async () => {
-      const { fetch } = recordingFetch();
-
-      const error = await openFileStream(target('file-tenant'), { fetch, sharePointCredential: NO_CREDENTIAL }).catch((err: unknown) => err);
-
-      expect((error as Error).message).toBe(
-        'cannot download file: the bot has no credential for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn\'t support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.'
-      );
-      expect((error as Error).message).not.toContain('contoso');
-      expect((error as Error).message).not.toContain('file-tenant');
     });
 
     it('is stopped when the pre-authorizing parameter is in its path rather than its query', async () => {

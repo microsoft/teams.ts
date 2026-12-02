@@ -36,7 +36,6 @@ import {
   FileCredentialError,
   FileDownloadError,
   FileDownloadReason,
-  FileError,
   FileScopeNotSupportedError,
   FileSharePointTokenError,
   FileSharePointTokenReason,
@@ -237,9 +236,9 @@ export type BotApiCredential = {
 };
 
 /**
- * Supplies the bot's app-only SharePoint token for a personal file's `downloadUrl`.
+ * Supplies an app-only SharePoint token for a personal file's `downloadUrl`: the bot's, or an agentic app instance's own.
  *
- * Built only for a turn without an agentic identity. Resolved at fetch time, so a turn that never downloads a file never acquires one.
+ * Never built for an agentic user's turn. Resolved at fetch time, so a turn that never downloads a file never acquires one.
  */
 export type SharePointCredential = {
   /** The conversation's tenant, used when the attachment carries no `tenantId`. */
@@ -322,11 +321,11 @@ export type OpenFileStreamOptions = {
    */
   botApiCredential?: BotApiCredential;
   /**
-   * Credential for a personal file's `downloadUrl` on a bot turn.
-   * When absent, only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request. Every agentic turn has none, so the bot's token is never sent on an agent's behalf.
+   * Credential for a personal file's `downloadUrl`: the bot's on the bot's turn, or the agentic app instance's own on an agentic app instance's turn.
+   * When absent, only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request. An agentic user's turn has none, and neither does an agentic recipient with no agentic app ID, so the bot's token is never sent in place of an agentic app instance's or an agentic user's.
    */
   sharePointCredential?: SharePointCredential;
-  /** Whether the turn is known to be agentic: its recipient has an agentic ID. With the Graph credential's actor, says why there's no SharePoint credential. */
+  /** Whether the recipient has an agentic ID. With the Graph credential's actor, says why there's no SharePoint credential. */
   agenticTurn?: boolean;
   /** Whether the turn is from Teams. When `false`, says why there's no SharePoint credential. */
   teamsTurn?: boolean;
@@ -445,7 +444,7 @@ async function openPersonalFileStream(
 /**
  * Fetch a personal file's `downloadUrl`, with the bot's app-only SharePoint token when one can be acquired, and record on `span` whether a token was sent and the response's status.
  *
- * Without a token, only a pre-authorized URL is sent. Any other URL throws {@link FileSharePointTokenError} without a request, because SharePoint would reject it, or {@link FileError} when the URL isn't on SharePoint or OneDrive. A response whose status isn't a success throws {@link FileUrlExpiredError}, {@link FileAccessError} or {@link FileDownloadError}.
+ * Without a token, only a pre-authorized URL is sent. Any other URL throws {@link FileSharePointTokenError} without a request, because SharePoint would reject it. A response whose status isn't a success throws {@link FileUrlExpiredError}, {@link FileAccessError} or {@link FileDownloadError}.
  */
 async function fetchPersonalFile(
   url: string,
@@ -457,7 +456,7 @@ async function fetchPersonalFile(
   throwIfCancelled(options?.signal);
 
   // A token request that's slow or stuck doesn't hold up a caller that gave up. It's left to finish, so its token is cached for the next download.
-  const { token: bearer, noTokenReason, failure } = await untilCancelled(tryResolveSharePointToken(url, target, options), options?.signal);
+  const { token: bearer, noTokenReason, failure, message } = await untilCancelled(tryResolveSharePointToken(url, target, options), options?.signal);
   const credentialKind = options?.sharePointCredential
     ? options.sharePointCredential.kind
     : APP_AUTH_CREDENTIAL_KIND.none;
@@ -484,13 +483,7 @@ async function fetchPersonalFile(
   if (stopped) {
     // Only a pre-authorized URL works without a token. SharePoint would reject any other with a 401 that doesn't say why, so the request isn't sent and the error says why instead.
     recordTeamsBotFilesDownloadRequest(attributes);
-    if (noTokenReason === 'notSharePoint') {
-      throw new FileError(NOT_SHAREPOINT_MESSAGE);
-    }
-    if (noTokenReason === 'notTeams') {
-      throw new FileError(NOT_TEAMS_MESSAGE);
-    }
-    throw new FileSharePointTokenError(noTokenReason, failure);
+    throw sharePointTokenError(noTokenReason, failure, message);
   }
 
   if (!bearer) {
@@ -732,19 +725,28 @@ async function tryResolveToken(options?: OpenFileStreamOptions): Promise<{ token
   }
 }
 
-/**
- * Why a download had no SharePoint token. `notSharePoint` means the download URL isn't on SharePoint or OneDrive, and `notTeams` means the turn isn't from Teams. Neither is a problem with the bot's credential, so both throw {@link FileError} rather than {@link FileSharePointTokenError}.
- */
-type NoTokenReason = FileSharePointTokenReason | 'notSharePoint' | 'notTeams';
-
-const NOT_TEAMS_MESSAGE = 'cannot download file: the turn isn\'t from Teams, so the bot\'s SharePoint token wasn\'t sent, and only pre-authorized download URLs are fetched without one. No request was sent. On any other channel the sender controls the attachment, so the bot\'s token could be sent to any SharePoint file the bot can read.';
-
-const NOT_SHAREPOINT_MESSAGE = 'cannot download file: the download URL isn\'t on SharePoint or OneDrive, so the bot\'s SharePoint token wasn\'t sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments are always on SharePoint or OneDrive, so check where this attachment came from.';
-
-/** A SharePoint token, or why there's none and what failed. */
+/** A SharePoint token, or why there's none, what failed, and the error message when it's more specific than the reason's own. */
 type SharePointTokenResult =
-  | { token: string; noTokenReason?: undefined; failure?: undefined }
-  | { token?: undefined; noTokenReason: NoTokenReason; failure?: unknown };
+  | { token: string; noTokenReason?: undefined; failure?: undefined; message?: undefined }
+  | { token?: undefined; noTokenReason: FileSharePointTokenReason; failure?: unknown; message?: string };
+
+/** No token, because the activity isn't one Teams sends. `detail` says how, and never holds the URL, the tenant or a token. */
+function unexpectedActivity(detail: string): SharePointTokenResult {
+  return { noTokenReason: 'unexpectedActivity', message: `cannot download file: unexpected activity: ${detail}` };
+}
+
+/**
+ * The error for a download stopped without a SharePoint token. `message`, when given, replaces the reason's own, so the detail stays off the public constructor.
+ */
+function sharePointTokenError(reason: FileSharePointTokenReason, failure?: unknown, message?: string): FileSharePointTokenError {
+  const error = new FileSharePointTokenError(reason, failure);
+  if (message) {
+    error.message = message;
+    // The stack's first line was written with the old message.
+    Error.captureStackTrace?.(error, sharePointTokenError);
+  }
+  return error;
+}
 
 /**
  * Resolve the bot's app-only SharePoint token for a personal file's `downloadUrl`.
@@ -760,10 +762,12 @@ async function tryResolveSharePointToken(
 
   if (!credential) {
     if (options?.teamsTurn === false) {
-      return { noTokenReason: 'notTeams' };
+      return unexpectedActivity('not from Teams');
     }
-    const agentic = options?.agenticTurn || options?.credential?.actor === 'agenticUser';
-    return { noTokenReason: agentic ? 'agenticIdentity' : 'noCredential' };
+    if (options?.agenticTurn || options?.credential?.actor === 'agenticUser') {
+      return unexpectedActivity('agentic recipient has no agentic app ID');
+    }
+    return { noTokenReason: 'noCredential', message: 'cannot download file: no SharePoint credential was passed' };
   }
 
   if (credential.kind === APP_AUTH_CREDENTIAL_KIND.none) {
@@ -774,7 +778,7 @@ async function tryResolveSharePointToken(
 
   if (!tenantId) {
     options?.log?.debug('no tenantId on the file attachment or the conversation, so no SharePoint token was requested');
-    return { noTokenReason: 'noTenant' };
+    return unexpectedActivity('no tenant ID');
   }
 
   if (!target.tenantId) {
@@ -819,7 +823,7 @@ async function tryResolveSharePointToken(
         if (!isSharePoint) {
           span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.none);
           options?.log?.debug('the download URL isn\'t on SharePoint or OneDrive, so the token acquired for it isn\'t sent');
-          return { noTokenReason: 'notSharePoint' };
+          return unexpectedActivity('the download URL isn\'t on SharePoint or OneDrive');
         }
 
         span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.acquired);
@@ -851,22 +855,16 @@ async function tryResolveSharePointToken(
 /**
  * The `files.download.no_token_reason` value for a reason. Exhaustive, so a new reason fails the build here rather than going unrecorded.
  */
-function noTokenReasonAttribute(reason: NoTokenReason): string {
+function noTokenReasonAttribute(reason: FileSharePointTokenReason): string {
   switch (reason) {
     case 'noCredential':
       return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.noCredential;
-    case 'agenticIdentity':
-      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.agenticIdentity;
     case 'credentialFailed':
       return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.credentialFailed;
-    case 'noTenant':
-      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.noTenant;
     case 'clientSecretToken':
       return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.clientSecretToken;
-    case 'notSharePoint':
-      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.notSharePoint;
-    case 'notTeams':
-      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.notTeams;
+    case 'unexpectedActivity':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.unexpectedActivity;
   }
 }
 

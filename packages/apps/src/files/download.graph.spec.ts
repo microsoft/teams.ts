@@ -378,8 +378,8 @@ describe('an expired pre-authorized URL', () => {
     ).rejects.toMatchObject({ details: '<html><body>Access Denied</body></html>' });
   });
 
-  it('points an agentic user at the agent permission model', async () => {
-    // An agent identity gets Graph scopes from its blueprint, so the guidance links the agent permission model.
+  it('points an agentic user at the docs for its Graph permissions', async () => {
+    // The guidance links the docs on how an agentic user gets its Graph permissions.
     const { fetch } = recordingFetch([{ status: 200 }]);
     const agentic: GraphCredential = { actor: 'agenticUser', token: async () => undefined };
 
@@ -488,7 +488,7 @@ describe('a bot turn', () => {
     expect(opened.sourceUrl).toBe(DOWNLOAD_URL);
   });
 
-  // No credential is the turn of an agentic identity that isn't an agentic user, which reads like a bot.
+  // With no Graph credential, as on any turn that isn't an agentic user's, it reads like a bot.
   it.each([
     ['an app credential', appCredential],
     ['no credential', undefined],

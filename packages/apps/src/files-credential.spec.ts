@@ -48,11 +48,11 @@ describe('selectFilesCredential', () => {
   });
 
   it.each<[string, AgenticIdentity]>([
-    ['an agent instance with no user', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: 'agentic-app-1' }],
+    ['an agentic app instance with no user', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: 'agentic-app-1' }],
     ['a blueprint alone', { agenticAppBlueprintId: 'blueprint-1' }],
     ['empty IDs', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: '', agenticUserId: '' }],
     ['null IDs', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: 'agentic-app-1', agenticUserId: null }],
-  ])('builds none for an agentic identity on a turn that is not an agentic user\'s: %s', (_, agenticIdentity) => {
+  ])('builds none when the recipient is not an agentic user, even with agentic IDs: %s', (_, agenticIdentity) => {
     const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
 
     expect(
@@ -178,7 +178,7 @@ describe('isAgenticUserTurn', () => {
     expect(isAgenticUserTurn({ role: 'bot' })).toBe(false);
   });
 
-  it('is false for an agent instance with no user', () => {
+  it('is false for an agentic app instance with no user', () => {
     expect(isAgenticUserTurn({ role: 'agenticAppInstance' })).toBe(false);
   });
 
@@ -188,48 +188,85 @@ describe('isAgenticUserTurn', () => {
 });
 
 describe('selectSharePointCredential', () => {
+  function getters() {
+    return {
+      getSharePointToken: jest.fn(async () => token('sp-token')),
+      getAgenticSharePointToken: jest.fn(async () => token('agentic-sp-token')),
+    };
+  }
+
   it.each([
     ['an agentic user\'s turn', { agenticAppId: 'agentic-app-1', agenticUserId: 'agentic-user-1', agenticAppBlueprintId: 'blueprint-1' }],
     ['the agenticUser role alone', { role: 'agenticUser' }],
-    ['an agentic app ID alone', { agenticAppId: 'agentic-app-1' }],
+    ['the agenticAppInstance role with no agentic app ID', { role: 'agenticAppInstance' }],
     ['a blueprint ID alone', { agenticAppBlueprintId: 'blueprint-1' }],
-    ['an agent instance with no user', { agenticAppId: 'agentic-app-1', agenticAppBlueprintId: 'blueprint-1' }],
-  ])('builds none for %s, so the bot\'s token is never sent on an agent\'s behalf', (_case, recipient) => {
-    const getSharePointToken = jest.fn(async () => token('sp-token'));
+  ])('builds none for %s, so no identity\'s token is sent on another\'s behalf', (_case, recipient) => {
+    const { getSharePointToken, getAgenticSharePointToken } = getters();
 
-    expect(selectSharePointCredential({ channelId: 'msteams', recipient, tenantId: 'tenant-1', getSharePointToken })).toBeUndefined();
+    expect(selectSharePointCredential({ channelId: 'msteams', recipient, tenantId: 'tenant-1', getSharePointToken, getAgenticSharePointToken })).toBeUndefined();
     expect(getSharePointToken).not.toHaveBeenCalled();
+    expect(getAgenticSharePointToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an agentic app ID alone', { agenticAppId: 'agentic-app-1' }],
+    ['an agentic app ID and a blueprint ID', { agenticAppId: 'agentic-app-1', agenticAppBlueprintId: 'blueprint-1', role: 'agenticAppInstance' }],
+  ])('sends the agentic app instance\'s own token, never the bot\'s, for %s', async (_case, recipient) => {
+    const { getSharePointToken, getAgenticSharePointToken } = getters();
+
+    const credential = selectSharePointCredential({ channelId: 'msteams', recipient, tenantId: 'tenant-42', getSharePointToken, getAgenticSharePointToken });
+
+    expect(credential?.conversationTenantId).toBe('tenant-42');
+    expect(credential?.kind).toBe('agentic_app');
+    expect(getAgenticSharePointToken).not.toHaveBeenCalled();
+    expect(await credential?.token('https://contoso.sharepoint.com/.default', 'file-tenant')).toBe('agentic-sp-token');
+    expect(getAgenticSharePointToken).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'agentic-app-1', 'file-tenant');
+    expect(getSharePointToken).not.toHaveBeenCalled();
+  });
+
+  it('reports no token when the agentic app instance has none', async () => {
+    const credential = selectSharePointCredential({
+      channelId: 'msteams',
+      recipient: { agenticAppId: 'agentic-app-1' },
+      getSharePointToken: async () => token('sp-token'),
+      getAgenticSharePointToken: async () => null,
+    });
+
+    expect(await credential?.token('https://contoso.sharepoint.com/.default', 'tenant-1')).toBeUndefined();
   });
 
   it.each([['webchat'], ['directline'], ['msteamsx'], [''], [undefined]])(
     'builds none off Teams, on channel %p, because the sender controls the attachment',
     (channelId) => {
-      const getSharePointToken = jest.fn(async () => token('sp-token'));
+      const { getSharePointToken, getAgenticSharePointToken } = getters();
 
-      expect(selectSharePointCredential({ channelId, tenantId: 'tenant-1', getSharePointToken })).toBeUndefined();
+      expect(selectSharePointCredential({ channelId, tenantId: 'tenant-1', getSharePointToken, getAgenticSharePointToken })).toBeUndefined();
+      expect(selectSharePointCredential({ channelId, recipient: { agenticAppId: 'agentic-app-1' }, tenantId: 'tenant-1', getSharePointToken, getAgenticSharePointToken })).toBeUndefined();
       expect(getSharePointToken).not.toHaveBeenCalled();
+      expect(getAgenticSharePointToken).not.toHaveBeenCalled();
     }
   );
 
   it('builds one on a Teams sub-channel', () => {
-    const credential = selectSharePointCredential({ channelId: 'msteams:COPILOT', tenantId: 'tenant-1', getSharePointToken: async () => token('sp-token') });
+    const credential = selectSharePointCredential({ channelId: 'msteams:COPILOT', tenantId: 'tenant-1', ...getters() });
 
     expect(credential).toBeDefined();
   });
 
   it('carries the conversation tenant and acquires the SharePoint token for the scope and tenant it is asked for, only when asked', async () => {
-    const getSharePointToken = jest.fn(async () => token('sp-token'));
+    const { getSharePointToken, getAgenticSharePointToken } = getters();
 
-    const credential = selectSharePointCredential({ channelId: 'msteams', recipient: { role: 'bot' }, tenantId: 'tenant-42', getSharePointToken });
+    const credential = selectSharePointCredential({ channelId: 'msteams', recipient: { role: 'bot' }, tenantId: 'tenant-42', getSharePointToken, getAgenticSharePointToken });
 
     expect(credential?.conversationTenantId).toBe('tenant-42');
     expect(getSharePointToken).not.toHaveBeenCalled();
     expect(await credential?.token('https://contoso.sharepoint.com/.default', 'file-tenant')).toBe('sp-token');
     expect(getSharePointToken).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'file-tenant');
+    expect(getAgenticSharePointToken).not.toHaveBeenCalled();
   });
 
   it('reports no token when the app has none', async () => {
-    const credential = selectSharePointCredential({ channelId: 'msteams', getSharePointToken: async () => null });
+    const credential = selectSharePointCredential({ channelId: 'msteams', getSharePointToken: async () => null, getAgenticSharePointToken: async () => null });
 
     expect(await credential?.token('https://contoso.sharepoint.com/.default', 'tenant-1')).toBeUndefined();
   });

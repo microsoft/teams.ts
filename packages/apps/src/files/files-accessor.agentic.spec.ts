@@ -9,7 +9,7 @@ import {
 import { Client as HttpClient, ConsoleLogger } from '@microsoft/teams.common';
 
 import { GraphCredential } from './download';
-import { FileError, FileSharePointTokenError } from './errors';
+import { FileSharePointTokenError } from './errors';
 import { FilesAccessor } from './files-accessor';
 
 /**
@@ -39,7 +39,7 @@ const agenticCredential: GraphCredential = { actor: 'agenticUser', token: async 
 describe('FilesAccessor on a bot turn', () => {
   const log = new ConsoleLogger('FilesAccessor.agentic.spec');
 
-  // No credential is the turn of an agentic identity that isn't an agentic user, which reads like a bot.
+  // With no Graph credential, as on any turn that isn't an agentic user's, it reads like a bot.
   it.each([
     ['an app credential', appCredential],
     ['no credential', undefined],
@@ -234,8 +234,8 @@ describe('FilesAccessor on a bot turn, reading a file', () => {
   });
 });
 
-describe('FilesAccessor on an agentic turn that is not an agentic user\'s', () => {
-  // Only an agentic user reads through Graph. Any other agentic identity gets no Graph credential, so its turn reads files as any turn with no credential does.
+describe('FilesAccessor when the recipient is agentic but not an agentic user', () => {
+  // Only an agentic user reads through Graph. An agentic app instance, or a recipient with only other agentic IDs, gets no Graph credential, so its turn reads files as any turn with no Graph credential does.
   const log = new ConsoleLogger('FilesAccessor.agentic.spec');
 
   it('lists a personal file, and download() reads it from the downloadUrl, not through Graph', async () => {
@@ -256,40 +256,40 @@ describe('FilesAccessor with no SharePoint credential, for a download URL that i
     content: { downloadUrl: 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1', fileType: 'pdf' },
   });
 
-  async function reasonFor(recipient?: object) {
+  // The accessor reads whether the turn is from Teams and whether the recipient is agentic from the activity.
+  it.each<[string, string, object, string, string]>([
+    [
+      'a bot on a Teams turn',
+      'msteams',
+      { id: 'bot', name: 'bot', role: 'bot' },
+      'noCredential',
+      'cannot download file: no SharePoint credential was passed',
+    ],
+    [
+      'an agentic recipient with no agentic app ID',
+      'msteams',
+      { id: 'recipient', name: 'recipient', agenticAppBlueprintId: 'blueprint-id' },
+      'unexpectedActivity',
+      'cannot download file: unexpected activity: agentic recipient has no agentic app ID',
+    ],
+    [
+      'a turn that isn\'t from Teams',
+      'webchat',
+      { id: 'bot', name: 'bot', role: 'bot' },
+      'unexpectedActivity',
+      'cannot download file: unexpected activity: not from Teams',
+    ],
+  ])('stops without a request for %s', async (_case, channelId, recipient, reason, message) => {
     const { client, urls } = recordingClient();
     const activity = activityWith([attachment]);
-    activity.channelId = 'msteams';
-    if (recipient) {
-      activity.recipient = recipient as typeof activity.recipient;
-    }
+    activity.channelId = channelId as typeof activity.channelId;
+    activity.recipient = recipient as typeof activity.recipient;
 
     const [file] = await new FilesAccessor(activity, log, client).list();
     const error = await file.download().catch((err: unknown) => err);
 
     expect(error).toBeInstanceOf(FileSharePointTokenError);
-    expect(urls).toEqual([]);
-    return (error as FileSharePointTokenError).reason;
-  }
-
-  it('gives noCredential when built directly without a credential on a bot turn', async () => {
-    expect(await reasonFor({ id: 'bot', name: 'bot', role: 'bot' })).toBe('noCredential');
-  });
-
-  it('gives agenticIdentity when the recipient has an agentic ID', async () => {
-    expect(await reasonFor({ id: 'agent', name: 'agent', agenticAppId: 'agentic-app-id' })).toBe('agenticIdentity');
-  });
-
-  it('stops with a FileError and no request when the turn isn\'t from Teams', async () => {
-    const { client, urls } = recordingClient();
-    const activity = activityWith([attachment]);
-    activity.channelId = 'webchat';
-
-    const [file] = await new FilesAccessor(activity, log, client).list();
-    const error = await file.download().catch((err: unknown) => err);
-
-    expect((error as object).constructor).toBe(FileError);
-    expect((error as Error).message).toContain('the turn isn\'t from Teams');
+    expect(error).toMatchObject({ reason, message });
     expect(urls).toEqual([]);
   });
 });

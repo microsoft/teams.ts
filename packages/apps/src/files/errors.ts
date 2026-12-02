@@ -1,7 +1,7 @@
 import { ConversationType } from '@microsoft/teams.api';
 
 /**
- * Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, a download URL that isn't on SharePoint or OneDrive, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
+ * Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
  *
  * Lets a caller catch those with one `instanceof` check, so a new one can be added without callers changing. A transport or service failure, such as a Graph 5xx, is not one of these. A network failure surfaces as the HTTP client's own error. A personal file's download URL request that got another status that isn't a success throws {@link FileDownloadError}, which extends `Error` rather than this class. A read through Graph or an inline image's response with another status surfaces as a plain `Error`.
  */
@@ -44,12 +44,11 @@ export class FileUrlExpiredError extends FileError {
 /**
  * Why a file download had no SharePoint token. See {@link FileSharePointTokenError}.
  * - `noCredential`: the bot has no credential for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads, so the bot needs a certificate, a federated identity credential or a managed identity.
- * - `agenticIdentity`: the turn is from an agentic identity, which never uses the bot's SharePoint token, so only pre-authorized URLs can be read.
  * - `credentialFailed`: the token request failed or returned no token. The failure, when there was one, is the error's `cause`. Common causes, though not the only ones: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.
- * - `noTenant`: neither the file attachment nor the conversation has a tenant ID, so no token was requested.
  * - `clientSecretToken`: the `token` function returned a token issued for a client secret, so it isn't sent. SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity, and file downloads use it instead of the `token` function.
+ * - `unexpectedActivity`: the activity isn't one Teams sends, so no token was requested. For example, it isn't from Teams, its download URL isn't on SharePoint or OneDrive, it has no tenant ID, or its agentic recipient has no agentic app ID. The message says which.
  */
-export type FileSharePointTokenReason = 'noCredential' | 'agenticIdentity' | 'credentialFailed' | 'noTenant' | 'clientSecretToken';
+export type FileSharePointTokenReason = 'noCredential' | 'credentialFailed' | 'clientSecretToken' | 'unexpectedActivity';
 
 /**
  * Raised when a file download couldn't get a SharePoint token and its download URL isn't pre-authorized. No request is sent.
@@ -320,22 +319,20 @@ function downloadUrlAccessMessage(status: number, actor?: FileActor, errorCode?:
 }
 
 /**
- * Says why a download had no SharePoint token and what to fix. Exhaustive for the same reason as {@link describeActor}.
+ * Says why a download had no SharePoint token. Exhaustive for the same reason as {@link describeActor}.
  *
  * Never the URL, the tenant or a token: telemetry records this message on the download span.
  */
 function sharePointTokenMessage(reason: FileSharePointTokenReason): string {
   switch (reason) {
     case 'noCredential':
-      return 'cannot download file: the bot has no credential for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn\'t support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.';
-    case 'agenticIdentity':
-      return 'cannot download file: this turn is from an agentic identity, which never sends the bot\'s SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent.';
+      return 'cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads';
     case 'credentialFailed':
-      return 'cannot download file: the bot couldn\'t get a SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent. The error\'s `cause` has the reason. Common causes: the bot\'s app has no service principal in the file\'s tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn\'t match.';
-    case 'noTenant':
-      return 'cannot download file: neither the file attachment nor the conversation has a tenant ID, so the bot couldn\'t request a SharePoint token, and only pre-authorized download URLs are fetched without one. No request was sent.';
+      return 'cannot download file: couldn\'t get a SharePoint token; see cause';
     case 'clientSecretToken':
-      return 'cannot download file: the token function returned a SharePoint token issued for a client secret, which SharePoint doesn\'t support for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. Configure a certificate, a federated identity credential or a managed identity for the bot. File downloads then use it instead of the token function.';
+      return 'cannot download file: the token option returned a client-secret token, which SharePoint doesn\'t accept for downloads';
+    case 'unexpectedActivity':
+      return 'cannot download file: unexpected activity';
   }
 }
 

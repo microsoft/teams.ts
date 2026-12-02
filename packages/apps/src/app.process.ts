@@ -81,6 +81,8 @@ export interface IActivityProcessorOptions<TPlugin extends IPlugin = IPlugin> {
    * with a client secret, or `null` when the app has no other credential.
    */
   readonly getSharePointToken: (scope: string, tenantId?: string) => Promise<IToken | null>;
+  /** Acquires an agentic app instance's own app-only SharePoint token for a scope in a tenant. */
+  readonly getAgenticSharePointToken: (scope: string, agenticAppId: string, tenantId?: string) => Promise<IToken | null>;
   /** The kind of credential `getSharePointToken` uses, for telemetry. */
   readonly getSharePointCredentialKind?: () => AppAuthCredentialKind;
   readonly activitySender: IActivitySender;
@@ -283,7 +285,7 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
 
       // Resolved at fetch time rather than eagerly, so a turn that never touches files pays nothing for it.
       //
-      // An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given. Any other turn gets no Graph credential.
+      // An agentic user reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agentic user, so it would 403 on exactly the files the agentic user was given. Any other turn gets no Graph credential.
       const filesCredential = selectFilesCredential({
         agenticIdentity,
         recipient: activity.recipient,
@@ -299,13 +301,14 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
         getToken: () => apiClient.http.token,
       });
 
-      // On a Teams turn other than an agentic one, a personal file's `downloadUrl` is read with the bot's app-only SharePoint token.
+      // On a Teams turn, a personal file's `downloadUrl` is read with the bot's or the agentic app instance's own app-only SharePoint token. An agentic user's turn has none.
       const filesSharePointCredential = selectSharePointCredential({
         channelId: activity.channelId,
         recipient: activity.recipient,
         tenantId: extractTenantId(activity),
         credentialKind: this.options.getSharePointCredentialKind?.(),
         getSharePointToken: (s, t) => this.options.getSharePointToken(s, t),
+        getAgenticSharePointToken: (s, a, t) => this.options.getAgenticSharePointToken(s, a, t),
       });
 
       const context = new ActivityContext({

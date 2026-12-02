@@ -64,40 +64,13 @@ describe('FileAccessError guidance', () => {
 });
 
 describe('FileSharePointTokenError guidance', () => {
-  it.each<FileSharePointTokenReason>(['noCredential', 'agenticIdentity', 'credentialFailed', 'noTenant', 'clientSecretToken'])(
-    'says no request was sent for %s',
-    (reason) => {
-      expect(new FileSharePointTokenError(reason).message).toMatch(/no request was sent/i);
-    }
-  );
-
-  it('points a failed token request at its cause and common credential problems', () => {
-    const message = new FileSharePointTokenError('credentialFailed').message;
-
-    expect(message).toContain('The error\'s `cause` has the reason.');
-    expect(message).toContain(
-      'has no service principal in the file\'s tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn\'t match.'
-    );
-  });
-
-  it('points a client secret\'s token at a credential for file downloads', () => {
-    const message = new FileSharePointTokenError('clientSecretToken').message;
-
-    expect(message).toContain('issued for a client secret');
-    expect(message).toContain('Configure a certificate, a federated identity credential or a managed identity');
-  });
-
-  it('lists every credential for file downloads when the bot has none', () => {
-    expect(new FileSharePointTokenError('noCredential').message).toContain(
-      'Configure a certificate, a federated identity credential or a managed identity for the bot.'
-    );
-  });
-
-  it('doesn\'t ask an agentic identity\'s turn to add a credential', () => {
-    const message = new FileSharePointTokenError('agenticIdentity').message;
-
-    expect(message).toContain('this turn is from an agentic identity');
-    expect(message).not.toMatch(/configure|certificate|add a/i);
+  it.each<[FileSharePointTokenReason, string]>([
+    ['noCredential', 'cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads'],
+    ['credentialFailed', 'cannot download file: couldn\'t get a SharePoint token; see cause'],
+    ['clientSecretToken', 'cannot download file: the token option returned a client-secret token, which SharePoint doesn\'t accept for downloads'],
+    ['unexpectedActivity', 'cannot download file: unexpected activity'],
+  ])('says why there was no token for %s', (reason, message) => {
+    expect(new FileSharePointTokenError(reason).message).toBe(message);
   });
 });
 

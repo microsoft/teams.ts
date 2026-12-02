@@ -60,7 +60,7 @@ export class FilesAccessor implements IFilesAccessor {
     private readonly credential?: GraphCredential,
     /** Bot API credential for reading inline images, resolved at fetch time. */
     private readonly botApiCredential?: BotApiCredential,
-    /** SharePoint credential for a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic turn. */
+    /** SharePoint credential for a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic user's turn, and when the recipient has an agentic ID but no agentic app ID. */
     private readonly sharePointCredential?: SharePointCredential
   ) {}
 

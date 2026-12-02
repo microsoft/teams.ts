@@ -147,6 +147,8 @@ export const APP_AUTH_CREDENTIAL_KIND = {
   federatedIdentity: 'federated_identity',
   managedIdentity: 'managed_identity',
   tokenFunction: 'token_function',
+  /** An agentic app instance's own token, from the agentic app token exchange. */
+  agenticApp: 'agentic_app',
   none: 'none',
 } as const;
 
@@ -197,12 +199,9 @@ export const APP_FILES_DOWNLOAD_TOKEN = {
  */
 export const APP_FILES_DOWNLOAD_NO_TOKEN_REASON = {
   noCredential: 'no_credential',
-  agenticIdentity: 'agentic_identity',
   credentialFailed: 'credential_failed',
-  noTenant: 'no_tenant',
   clientSecretToken: 'client_secret_token',
-  notSharePoint: 'not_sharepoint',
-  notTeams: 'not_teams',
+  unexpectedActivity: 'unexpected_activity',
 } as const;
 
 /**

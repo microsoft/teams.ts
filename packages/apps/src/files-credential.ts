@@ -1,7 +1,7 @@
 import { AgenticIdentity, IToken } from '@microsoft/teams.api';
 import { Token } from '@microsoft/teams.common';
 
-import { AppAuthCredentialKind } from './diagnostics/constants';
+import { APP_AUTH_CREDENTIAL_KIND, AppAuthCredentialKind } from './diagnostics/constants';
 import { BotApiCredential, GraphCredential, SharePointCredential } from './files/download';
 import { FileActor } from './files/errors';
 
@@ -12,6 +12,16 @@ import { FileActor } from './files/errors';
  */
 export function isAgenticUserTurn(recipient?: { agenticUserId?: string; role?: string }): boolean {
   return Boolean(recipient?.agenticUserId) || recipient?.role?.toLowerCase() === 'agenticuser';
+}
+
+/**
+ * Whether the inbound activity is an agentic app instance's turn: it isn't an agentic user's turn, and its recipient carries an agentic app ID or has the role `agenticAppInstance`.
+ *
+ * Either is enough, for the same reason as {@link isAgenticUserTurn}: a turn whose role is missing still counts as the agentic app instance's, rather than being read as the bot's.
+ */
+export function isAgenticAppInstanceTurn(recipient?: { agenticAppId?: string; agenticUserId?: string; role?: string }): boolean {
+  return !isAgenticUserTurn(recipient) &&
+    (Boolean(recipient?.agenticAppId) || recipient?.role?.toLowerCase() === 'agenticappinstance');
 }
 
 /** The inbound activity's recipient, as far as reading files needs it. */
@@ -34,7 +44,7 @@ function missingAgenticUserIds(recipient: FilesRecipient): string[] {
 /**
  * Choose which identity reads a file's bytes through Graph, for the current inbound activity.
  *
- * On an agentic user's turn, the agentic user reads as itself, never with the app token: an app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given. Its token needs the recipient's agentic app ID and agentic user ID. If either is missing, the credential still reads as the agentic user but has no token, so a file read fails with `FileCredentialError` before any request rather than falling back to another identity.
+ * On an agentic user's turn, the agentic user reads as itself, never with the app token: an app-only token sees what the app may read tenant-wide, a different set from what was shared with the agentic user, so it would 403 on exactly the files the agentic user was given. Its token needs the recipient's agentic app ID and agentic user ID. If either is missing, the credential still reads as the agentic user but has no token, so a file read fails with `FileCredentialError` before any request rather than falling back to another identity.
  *
  * On any other turn there is no Graph credential: files are read from their `downloadUrl`.
  *
@@ -61,7 +71,7 @@ export function selectFilesCredential(options: {
   if (recipient && isAgenticUserTurn(recipient)) {
     const missing = missingAgenticUserIds(recipient);
 
-    // Not `undefined`: with no credential the files code treats the turn as a bot's. A credential with no token keeps the read as the agentic user, where it fails before any request.
+    // Not `undefined`: with no credential the files code treats the turn as the bot's. A credential with no token keeps the read as the agentic user, where it fails before any request.
     if (missing.length > 0) {
       return as('agenticUser', async () => {
         throw new Error(`the activity is an agentic user's turn but its recipient has no ${missing.join(' or ')}, so no token was requested`);
@@ -88,10 +98,11 @@ export function isTeamsTurn(channelId?: string): boolean {
   return channelId?.split(':', 1)[0] === 'msteams';
 }
 
-/** Whether the recipient is an agentic user or has an agentic app ID, agentic user ID or agentic app blueprint ID. */
+/** Whether the recipient is an agentic user or an agentic app instance, or has an agentic app ID, agentic user ID or agentic app blueprint ID. */
 export function hasAgenticId(recipient?: FilesRecipient): boolean {
   return Boolean(
     isAgenticUserTurn(recipient) ||
+      isAgenticAppInstanceTurn(recipient) ||
       recipient?.agenticAppId ||
       recipient?.agenticUserId ||
       recipient?.agenticAppBlueprintId
@@ -99,11 +110,15 @@ export function hasAgenticId(recipient?: FilesRecipient): boolean {
 }
 
 /**
- * Build the credential that sends the bot's app-only SharePoint token to a personal file's `downloadUrl`, for the current inbound activity.
+ * Build the credential that sends an app-only SharePoint token to a personal file's `downloadUrl`, for the current inbound activity.
  *
- * None off Teams, because on any other channel the sender controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read. A Teams sub-channel such as `msteams:COPILOT` counts as Teams.
+ * None off Teams, because on any other channel the sender controls the attachment, so the token could be sent to any SharePoint file the app can read. A Teams sub-channel such as `msteams:COPILOT` counts as Teams.
  *
- * None when it's an agentic user's turn or the recipient has an agentic app ID, agentic user ID or agentic app blueprint ID, so the bot's app token is never sent on an agent's behalf. An agentic user's files are read through Graph as the agentic user.
+ * On Teams, each identity sends its own token, never another's:
+ * - Bot: the bot's SharePoint token.
+ * - Agentic app instance (see {@link isAgenticAppInstanceTurn}): the agentic app instance's own app-only token, from the agentic app token exchange. None when the recipient has no agentic app ID.
+ * - Agentic user: none. Its files are read through Graph as the agentic user.
+ * - Any other agentic ID, such as a blueprint ID alone: none.
  *
  * The token is resolved lazily, so a turn that never downloads a file never acquires one.
  */
@@ -118,10 +133,31 @@ export function selectSharePointCredential(options: {
   credentialKind?: AppAuthCredentialKind;
   /** Acquires the bot's app-only SharePoint token, never with a client secret. */
   getSharePointToken: (scope: string, tenantId: string) => Promise<IToken | null>;
+  /** Acquires an agentic app instance's own app-only SharePoint token. */
+  getAgenticSharePointToken: (scope: string, agenticAppId: string, tenantId: string) => Promise<IToken | null>;
 }): SharePointCredential | undefined {
-  const { channelId, recipient, tenantId, credentialKind, getSharePointToken } = options;
+  const { channelId, recipient, tenantId, credentialKind, getSharePointToken, getAgenticSharePointToken } = options;
 
-  if (!isTeamsTurn(channelId) || hasAgenticId(recipient)) {
+  if (!isTeamsTurn(channelId)) {
+    return undefined;
+  }
+
+  if (isAgenticAppInstanceTurn(recipient)) {
+    const agenticAppId = recipient?.agenticAppId;
+
+    // Without its ID there's no token to request as the agentic app instance, and the bot's token would read as a different identity.
+    if (!agenticAppId) {
+      return undefined;
+    }
+
+    return {
+      conversationTenantId: tenantId,
+      kind: APP_AUTH_CREDENTIAL_KIND.agenticApp,
+      token: async (scope, tenant) => (await getAgenticSharePointToken(scope, agenticAppId, tenant))?.toString(),
+    };
+  }
+
+  if (hasAgenticId(recipient)) {
     return undefined;
   }
 

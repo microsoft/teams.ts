@@ -994,10 +994,10 @@ describe('App', () => {
     });
 
     it.each([
-      ['an agent instance with no user', { agenticAppId: 'agent-app' }],
+      ['an agentic app instance with no user', { agenticAppId: 'agent-app' }],
       ['a blueprint alone', {}],
-    ])('gives ctx.files no Graph credential when the agentic identity is %s, since it is not an agentic user', async (_, ids) => {
-      // Without an agentic user ID or the agenticUser role, an agentic identity isn't an agentic user. It has no Graph token of its own, and the app's token would read as a different identity, so it gets neither.
+    ])('gives ctx.files no Graph credential when the recipient is %s, since it is not an agentic user', async (_, ids) => {
+      // Without an agentic user ID or the agenticUser role, the recipient isn't an agentic user. It has no Graph token of its own, and the app's token would read as a different identity, so it gets neither.
       const incomingActivity: IMessageActivity = new MessageActivity('hello')
         .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
         .withRecipient({
@@ -1135,7 +1135,7 @@ describe('App', () => {
       expect(getAppGraphToken).not.toHaveBeenCalled();
     });
 
-    it('gives ctx.files a SharePoint credential on a non-agentic turn, wired to the SharePoint token and the conversation tenant', async () => {
+    it('gives ctx.files a SharePoint credential on a bot turn, wired to the SharePoint token and the conversation tenant', async () => {
       const incomingActivity: IMessageActivity = new MessageActivity('hello')
         .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
         .withRecipient({ id: 'bot-1', name: 'Test Bot', role: 'bot' })
@@ -1161,7 +1161,7 @@ describe('App', () => {
       expect(getAppToken).not.toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', expect.anything());
     });
 
-    it('gives ctx.files no SharePoint credential on an agentic turn', async () => {
+    it('gives ctx.files no SharePoint credential on an agentic user\'s turn', async () => {
       const incomingActivity: IMessageActivity = new MessageActivity('hello')
         .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
         .withRecipient({

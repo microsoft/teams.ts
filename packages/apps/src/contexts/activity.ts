@@ -47,7 +47,7 @@ export interface IActivityContextConstructorArgs {
   filesBotApiCredential?: BotApiCredential;
 
   /**
-   * SharePoint credential used by the file path to read a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic turn.
+   * SharePoint credential used by the file path to read a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic user's turn, and when the recipient has an agentic ID but no agentic app ID.
    *
    * Constructor-only for the same reason as {@link filesCredential}.
    * @internal

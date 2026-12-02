@@ -286,6 +286,7 @@ export class App<TPlugin extends IPlugin = IPlugin> {
       getAppGraphToken: (tenantId) => this.getAppGraphToken(tenantId),
       getAgenticGraphToken: (identity, tenantId) => this.getAgenticGraphToken(identity, tenantId),
       getSharePointToken: (scope, tenantId) => this.tokenManager.getSharePointToken(scope, tenantId),
+      getAgenticSharePointToken: (scope, agenticAppId, tenantId) => this.tokenManager.getAgenticAppToken(scope, agenticAppId, tenantId),
       getSharePointCredentialKind: () => this.tokenManager.sharePointCredentialKind,
       activitySender: this.activitySender,
       api: this.api,
