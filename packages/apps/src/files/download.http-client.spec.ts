@@ -12,11 +12,14 @@ import {
   type RequestConfig,
 } from '@microsoft/teams.common';
 
-import { type GraphCredential } from './download';
+import { type GraphCredential, type SharePointCredential } from './download';
 import { FileUrlExpiredError } from './errors';
 import { FilesAccessor } from './files-accessor';
 import { encodeSharingUrl } from './graph-share';
 import { IncomingFile } from './incoming-file';
+
+/** A JWT-shaped SharePoint token. Only its `aud` claim is read. */
+const SP_TOKEN = `e30.${Buffer.from(JSON.stringify({ aud: '00000003-0000-0ff1-ce00-000000000000' })).toString('base64url')}.sig`;
 
 /**
  * Answers the request with a canned response instead of hitting the network, and records
@@ -64,12 +67,12 @@ class CapturingTransport implements Middleware {
   }
 }
 
-function fileWith(client: HttpClient): IncomingFile {
+function fileWith(client: HttpClient, downloadUrl = 'https://download.example/notes.txt?tempauth=abc'): IncomingFile {
   return new IncomingFile({
     name: 'notes.txt',
     scope: 'personal',
     source: 'botActivity',
-    downloadUrl: 'https://download.example/notes.txt?tempauth=abc',
+    downloadUrl,
     httpClient: client,
   });
 }
@@ -88,7 +91,7 @@ describe('file download via HttpClient', () => {
     expect(transport.lastRequest.responseType).toBe('stream');
   });
 
-  // The URL carries its own `tempauth` credential; a bearer token on top can get it rejected.
+  // The client's own token is for the Bot API and must not reach file storage.
   it('does not attach an Authorization header even when the client has a token', async () => {
     const transport = new CapturingTransport(200, 'hi');
     const client = new HttpClient({
@@ -130,18 +133,44 @@ describe('file download via HttpClient', () => {
     expect(transport.header('User-Agent')).toBe('teams.ts-test/1.0');
   });
 
-  it('maps a 401 onto FileUrlExpiredError rather than throwing a transport error', async () => {
+  it('maps a 401 on an expired URL onto FileUrlExpiredError rather than throwing a transport error', async () => {
     const transport = new CapturingTransport(401, '');
     const client = new HttpClient({ middlewares: [transport] });
+    // A pre-authorized URL with a synthetic value that expired in 2001.
+    const expiredUrl = `https://download.example/notes.txt?tempauth=x.${Buffer.from(JSON.stringify({ exp: '1000000000' })).toString('base64url')}.x`;
 
-    await expect(fileWith(client).download()).rejects.toThrow(FileUrlExpiredError);
+    await expect(fileWith(client, expiredUrl).download()).rejects.toThrow(FileUrlExpiredError);
   });
 
-  it('surfaces other non-2xx statuses as a download failure', async () => {
+  it('surfaces other non-2xx statuses as FileDownloadError', async () => {
     const transport = new CapturingTransport(500, '');
     const client = new HttpClient({ middlewares: [transport] });
 
-    await expect(fileWith(client).download()).rejects.toThrow(/failed to download file: 500/);
+    await expect(fileWith(client).download()).rejects.toMatchObject({ name: 'FileDownloadError', reason: 'failed', status: 500 });
+  });
+
+  it.each([
+    ['a 429 with Retry-After is throttled, with the header trimmed', 429, ' 30 ', { reason: 'throttled', retryAfter: '30' }],
+    ['a 503 with a blank Retry-After failed', 503, ' ', { reason: 'failed', retryAfter: undefined }],
+  ])('reads the Retry-After header: %s', async (_, status, retryAfter, expected) => {
+    const transport = new CapturingTransport(status, '', { 'retry-after': retryAfter });
+    const client = new HttpClient({ middlewares: [transport] });
+
+    await expect(fileWith(client).download()).rejects.toMatchObject({ name: 'FileDownloadError', status, ...expected });
+  });
+
+  it('reads the service\'s error code from a JSON error body', async () => {
+    const transport = new CapturingTransport(404, '{"error":{"code":"itemNotFound","message":"The item wasn\'t found."}}', {
+      'content-type': 'application/json',
+    });
+    const client = new HttpClient({ middlewares: [transport] });
+
+    await expect(fileWith(client).download()).rejects.toMatchObject({
+      name: 'FileDownloadError',
+      reason: 'notFound',
+      status: 404,
+      errorCode: 'itemNotFound',
+    });
   });
 
   it('prefers an explicitly injected fetch over the client', async () => {
@@ -185,6 +214,79 @@ describe('file download via HttpClient', () => {
     expect((await file!.download()).text()).toBe('threaded');
     expect(transport.requests).toHaveLength(1);
     expect(transport.lastRequest.url).toBe('https://download.example/report.pdf?tempauth=abc');
+  });
+
+  it('threads the attachment tenant and the SharePoint credential from FilesAccessor through to the request', async () => {
+    const transport = new CapturingTransport(200, 'threaded', { 'content-type': 'text/plain' });
+    const client = new HttpClient({ middlewares: [transport] });
+    const token = jest.fn(async () => SP_TOKEN);
+
+    const activity = MessageActivity.from({
+      type: 'message',
+      conversation: { conversationType: 'personal' },
+      attachments: [
+        {
+          contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
+          name: 'report.pdf',
+          content: {
+            downloadUrl: 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1',
+            tenantId: 'file-tenant',
+          },
+        },
+      ],
+    } as unknown as IMessageActivity);
+
+    const sharePointCredential: SharePointCredential = { conversationTenantId: 'conversation-tenant', token };
+    const accessor = new FilesAccessor(
+      activity,
+      new ConsoleLogger('threading.spec'),
+      client,
+      undefined,
+      undefined,
+      sharePointCredential
+    );
+    const file = await accessor.first();
+
+    expect((await file!.download()).text()).toBe('threaded');
+    expect(token).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'file-tenant');
+    expect(transport.requests).toHaveLength(1);
+    expect(transport.header('Authorization')).toBe(`Bearer ${SP_TOKEN}`);
+  });
+
+  it('asks for the token in the conversation\'s tenant when the attachment\'s tenantId isn\'t a string', async () => {
+    const transport = new CapturingTransport(200, 'threaded', { 'content-type': 'text/plain' });
+    const client = new HttpClient({ middlewares: [transport] });
+    const token = jest.fn(async () => SP_TOKEN);
+
+    const activity = MessageActivity.from({
+      type: 'message',
+      conversation: { conversationType: 'personal' },
+      attachments: [
+        {
+          contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
+          name: 'report.pdf',
+          content: {
+            downloadUrl: 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1',
+            tenantId: 42,
+          },
+        },
+      ],
+    } as unknown as IMessageActivity);
+
+    const sharePointCredential: SharePointCredential = { conversationTenantId: 'conversation-tenant', token };
+    const accessor = new FilesAccessor(
+      activity,
+      new ConsoleLogger('threading.spec'),
+      client,
+      undefined,
+      undefined,
+      sharePointCredential
+    );
+    const file = await accessor.first();
+
+    expect((await file!.download()).text()).toBe('threaded');
+    expect(token).toHaveBeenCalledTimes(1);
+    expect(token).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'conversation-tenant');
   });
 
   // The accessor and the dispatcher share one scope check. This walks both, so a group chat file an agentic user's `list()` surfaces is shown to also download, through Graph and as the agent.

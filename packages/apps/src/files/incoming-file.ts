@@ -10,6 +10,7 @@ import {
   FileFetchTarget,
   GraphCredential,
   openFileStream,
+  SharePointCredential,
 } from './download';
 import { DownloadedFile } from './downloaded-file';
 import { inlineImageNaming, sniffImageFormat } from './inline-image';
@@ -33,12 +34,20 @@ export interface IIncomingFileInit {
    * For an inline image, the name without an extension; the downloaded extension comes from the bytes.
    */
   inlineImageBaseName?: string;
-  /** Short-lived, pre-authorized download URL (personal scope). */
+  /** Short-lived download URL (personal scope), used as is. */
   downloadUrl?: string;
+  /** The tenant to acquire the SharePoint token for `downloadUrl` in, from the attachment. */
+  tenantId?: string;
   /** Graph credential for the current actor, resolved at fetch time rather than captured here. */
   credential?: GraphCredential;
   /** Bot API credential for inline images, resolved at fetch time. */
   botApiCredential?: BotApiCredential;
+  /** SharePoint credential for `downloadUrl`, resolved at fetch time. */
+  sharePointCredential?: SharePointCredential;
+  /** Whether the turn is known to be agentic: its recipient has an agentic ID. */
+  agenticTurn?: boolean;
+  /** Whether the turn is from Teams. */
+  teamsTurn?: boolean;
   /** Logger, so which fetch route was taken is diagnosable. */
   log?: ILogger;
   /** Injectable fetch used to keep tests off the network; takes precedence over `httpClient`. */
@@ -62,9 +71,13 @@ export class IncomingFile implements IIncomingFile {
   readonly raw?: unknown;
 
   private readonly downloadUrl?: string;
+  private readonly _tenantId?: string;
   private readonly _inlineImageBaseName?: string;
   private readonly _credential?: GraphCredential;
   private readonly _botApiCredential?: BotApiCredential;
+  private readonly _sharePointCredential?: SharePointCredential;
+  private readonly _agenticTurn?: boolean;
+  private readonly _teamsTurn?: boolean;
   private readonly _log?: ILogger;
   private readonly _fetch?: FileFetch;
   private readonly _httpClient?: HttpClient;
@@ -81,9 +94,13 @@ export class IncomingFile implements IIncomingFile {
     this.contentUrl = init.contentUrl;
     this.raw = init.raw;
     this.downloadUrl = init.downloadUrl;
+    this._tenantId = init.tenantId;
     this._inlineImageBaseName = init.inlineImageBaseName;
     this._credential = init.credential;
     this._botApiCredential = init.botApiCredential;
+    this._sharePointCredential = init.sharePointCredential;
+    this._agenticTurn = init.agenticTurn;
+    this._teamsTurn = init.teamsTurn;
     this._log = init.log;
     this._fetch = init.fetch;
     this._httpClient = init.httpClient;
@@ -183,6 +200,7 @@ export class IncomingFile implements IIncomingFile {
     return {
       scope: this.scope,
       downloadUrl: this.downloadUrl,
+      tenantId: this._tenantId,
       contentUrl: this.contentUrl,
       contentType: this.contentType,
       attachmentStyle: this.attachmentStyle,
@@ -198,6 +216,9 @@ export class IncomingFile implements IIncomingFile {
       httpClient: this._httpClient,
       credential: this._credential,
       botApiCredential: this._botApiCredential,
+      sharePointCredential: this._sharePointCredential,
+      agenticTurn: this._agenticTurn,
+      teamsTurn: this._teamsTurn,
       log: this._log,
     };
   }

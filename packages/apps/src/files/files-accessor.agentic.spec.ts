@@ -1,18 +1,21 @@
+import { Readable } from 'stream';
+
 import {
   Attachment,
   FILE_DOWNLOAD_INFO_CONTENT_TYPE,
   IMessageActivity,
   MessageActivity,
 } from '@microsoft/teams.api';
-import { ConsoleLogger } from '@microsoft/teams.common';
+import { Client as HttpClient, ConsoleLogger } from '@microsoft/teams.common';
 
 import { GraphCredential } from './download';
+import { FileError, FileSharePointTokenError } from './errors';
 import { FilesAccessor } from './files-accessor';
 
 /**
- * An attachment shaped the way the platform sends one to an Agentic User: a browsable `contentUrl`, and no `downloadUrl` anywhere in `content`.
+ * An attachment with a browsable `contentUrl` and no `downloadUrl` anywhere in `content`.
  */
-function agenticAttachment(over: Partial<Attachment> = {}): Attachment {
+function contentUrlOnlyAttachment(over: Partial<Attachment> = {}): Attachment {
   return {
     contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
     contentUrl: 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf',
@@ -33,60 +36,28 @@ function activityWith(attachments: Attachment[], conversationType = 'personal'):
 const appCredential: GraphCredential = { actor: 'app', token: async () => 'app-token' };
 const agenticCredential: GraphCredential = { actor: 'agenticUser', token: async () => 'agent-token' };
 
-describe('FilesAccessor with no downloadUrl', () => {
+describe('FilesAccessor on a bot turn', () => {
   const log = new ConsoleLogger('FilesAccessor.agentic.spec');
 
-  it('surfaces a contentUrl-only attachment as a file', async () => {
-    // An Agentic User's attachment carries a `contentUrl` and no `downloadUrl`, so a mapper that requires `downloadUrl` returns an empty `list()` for every file in every scope.
-    const files = await new FilesAccessor(activityWith([agenticAttachment()]), log).list();
+  // No credential is the turn of an agentic identity that isn't an agentic user, which reads like a bot.
+  it.each([
+    ['an app credential', appCredential],
+    ['no credential', undefined],
+  ] as [string, GraphCredential | undefined][])(
+    'skips a file with only a contentUrl in every scope, with %s',
+    async (_, credential) => {
+      for (const scope of ['personal', 'groupChat', 'channel']) {
+        const accessor = new FilesAccessor(activityWith([contentUrlOnlyAttachment()], scope), log, undefined, credential);
 
-    expect(files).toHaveLength(1);
-    expect(files[0].name).toBe('report.pdf');
-    expect(files[0].contentUrl).toBe('https://contoso.sharepoint.com/personal/a/Documents/report.pdf');
-    expect(files[0].uniqueId).toBe('odsp-unique-id');
-    expect(files[0].extension).toBe('pdf');
-  });
-
-  it('skips a contentUrl-only attachment outside personal scope on a turn with no credential', async () => {
-    // The platform's agentic path applies no scope filter, so an agent in a group chat does receive these. Without an agentic user credential the dispatcher refuses them outside `personal`, so surfacing one would put a handle in `list()` that then fails at `download()` with the scope error.
-    for (const scope of ['groupChat', 'channel']) {
-      const files = await new FilesAccessor(activityWith([agenticAttachment()], scope), log).list();
-      expect(files).toHaveLength(0);
+        expect(await accessor.list()).toHaveLength(0);
+      }
     }
-  });
-
-  it('surfaces a contentUrl-only attachment in group chat and channel on an Agentic User turn', async () => {
-    // An @mentioned agent receives these outside `personal`, and Graph reads them as the agent's own identity.
-    for (const scope of ['groupChat', 'channel']) {
-      const accessor = new FilesAccessor(activityWith([agenticAttachment()], scope), log, undefined, agenticCredential);
-      const files = await accessor.list();
-
-      expect(files).toHaveLength(1);
-      expect(files[0].scope).toBe(scope);
-      expect(files[0].contentUrl).toBe('https://contoso.sharepoint.com/personal/a/Documents/report.pdf');
-    }
-  });
-
-  it('skips a contentUrl-only attachment in group chat and channel on an app turn', async () => {
-    // The platform delivers files outside `personal` only to an agentic user, so an app identity keeps the scope gate.
-    for (const scope of ['groupChat', 'channel']) {
-      const accessor = new FilesAccessor(activityWith([agenticAttachment()], scope), log, undefined, appCredential);
-
-      expect(await accessor.list()).toHaveLength(0);
-    }
-  });
-
-  it('skips a contentUrl-only attachment in a scope it does not recognize, even on an Agentic User turn', async () => {
-    // A conversation type the SDK has not seen stays closed, whoever the actor is.
-    const accessor = new FilesAccessor(activityWith([agenticAttachment()], 'meeting'), log, undefined, agenticCredential);
-
-    expect(await accessor.list()).toHaveLength(0);
-  });
+  );
 
   it('still surfaces a downloadUrl attachment outside personal scope', async () => {
-    // The scope condition rides on the contentUrl branch only, so `list()` still surfaces a pre-authorized `downloadUrl` outside `personal`, and `download()` throws the scope error. The platform delivers no `downloadUrl` there today, so this pins a defensive path.
-    const attachment = agenticAttachment({
-      content: { downloadUrl: 'https://download.example/r.pdf?tempauth=abc', fileType: 'pdf' },
+    // `list()` surfaces a `downloadUrl` outside `personal`, and `download()` throws the scope error. This pins a defensive path.
+    const attachment = contentUrlOnlyAttachment({
+      content: { downloadUrl: 'https://download.example/r.pdf', fileType: 'pdf' },
     });
 
     const files = await new FilesAccessor(activityWith([attachment], 'groupChat'), log).list();
@@ -95,7 +66,7 @@ describe('FilesAccessor with no downloadUrl', () => {
   });
 
   it('skips an attachment with neither URL', async () => {
-    const attachment = agenticAttachment({ contentUrl: undefined, content: { fileType: 'pdf' } });
+    const attachment = contentUrlOnlyAttachment({ contentUrl: undefined, content: { fileType: 'pdf' } });
 
     const files = await new FilesAccessor(activityWith([attachment]), log).list();
 
@@ -103,65 +74,222 @@ describe('FilesAccessor with no downloadUrl', () => {
   });
 
   it('skips an attachment with no name', async () => {
-    const files = await new FilesAccessor(activityWith([agenticAttachment({ name: undefined })]), log).list();
+    const attachment = contentUrlOnlyAttachment({ name: undefined, content: { downloadUrl: 'https://download.example/r.pdf' } });
 
-    expect(files).toHaveLength(0);
+    expect(await new FilesAccessor(activityWith([attachment]), log).list()).toHaveLength(0);
   });
 
   it('does not drop the rest of the list when one entry is unusable', async () => {
     const files = await new FilesAccessor(
-      activityWith([agenticAttachment({ contentUrl: undefined, content: {} }), agenticAttachment()]),
+      activityWith([
+        contentUrlOnlyAttachment({ contentUrl: undefined, content: {} }),
+        contentUrlOnlyAttachment({ content: { downloadUrl: 'https://download.example/r.pdf' } }),
+      ]),
       log
     ).list();
 
     expect(files).toHaveLength(1);
   });
-  it('keeps the pre-authorized route when a metadata field is wrong-typed', async () => {
-    // `uniqueId` and `fileType` are metadata. Rejecting the whole `content` over one of them drops the `downloadUrl`
-    // beside it, and the file then routes through Graph and fails on a bot holding no Graph credential, reporting a
-    // consent problem for what is really bad data.
-    // Asserted in a group chat on a turn with no credential, where the Graph route is closed: a file surfaced here can only have reached the list on its `downloadUrl`, which `downloadUrl` being private on the handle makes hard to show directly.
-    const wrongTypedMetadata = agenticAttachment({
-      content: { downloadUrl: 'https://download.example/tempauth=abc', uniqueId: 42, fileType: 7 },
+
+  it('keeps the downloadUrl when a metadata field is wrong-typed', async () => {
+    // `uniqueId` and `fileType` are metadata. Rejecting the whole `content` over one of them would drop the `downloadUrl` beside it, and the file would no longer be listed.
+    const wrongTypedMetadata = contentUrlOnlyAttachment({
+      content: { downloadUrl: 'https://download.example/r.pdf', uniqueId: 42, fileType: 7 },
     } as unknown as Partial<Attachment>);
 
-    const files = await new FilesAccessor(activityWith([wrongTypedMetadata], 'groupChat'), log).list();
+    const files = await new FilesAccessor(activityWith([wrongTypedMetadata]), log).list();
 
     expect(files).toHaveLength(1);
-    // Dropped one at a time rather than taken at face value, which would throw later in the sharing-url encoder.
+    // Dropped one at a time rather than taken at face value.
     expect(files[0].uniqueId).toBeUndefined();
     expect(files[0].extension).toBeUndefined();
   });
 
   it('drops only the wrong-typed field, keeping the valid metadata beside it', async () => {
-    const partiallyWrongTyped = agenticAttachment({
-      content: { downloadUrl: 'https://download.example/tempauth=abc', uniqueId: 'odsp-unique-id', fileType: 7 },
+    const partiallyWrongTyped = contentUrlOnlyAttachment({
+      content: { downloadUrl: 'https://download.example/r.pdf', uniqueId: 'odsp-unique-id', fileType: 7 },
     } as unknown as Partial<Attachment>);
 
-    const files = await new FilesAccessor(activityWith([partiallyWrongTyped], 'groupChat'), log).list();
+    const files = await new FilesAccessor(activityWith([partiallyWrongTyped]), log).list();
 
     expect(files).toHaveLength(1);
     expect(files[0].uniqueId).toBe('odsp-unique-id');
     expect(files[0].extension).toBeUndefined();
   });
 
-  it('does not open the Graph route when the downloadUrl itself is wrong-typed', async () => {
-    // A declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route
-    // applies in any scope. Falling to Graph here would resolve a payload already judged malformed, and would do it
-    // on whichever identity the turn happens to carry.
-    const wrongTypedDownloadUrl = agenticAttachment({
+  it('skips a file whose downloadUrl is wrong-typed', async () => {
+    const wrongTypedDownloadUrl = contentUrlOnlyAttachment({
       content: { downloadUrl: 42, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
     } as unknown as Partial<Attachment>);
 
-    expect(await new FilesAccessor(activityWith([wrongTypedDownloadUrl], 'groupChat'), log).list()).toHaveLength(0);
     expect(await new FilesAccessor(activityWith([wrongTypedDownloadUrl]), log).list()).toHaveLength(0);
   });
+});
 
-  it('opens the Graph route for content that parsed and declares no downloadUrl', async () => {
-    // The agentic shape itself, which is the one case the route exists for.
-    const files = await new FilesAccessor(activityWith([agenticAttachment()]), log).list();
+/** A pre-authorized URL, because a bot turn with no SharePoint token sends only those. */
+const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth';
 
+/** Records the URL of every request, so which route `download()` took is observable. */
+function recordingClient() {
+  const urls: string[] = [];
+  const client = {
+    get: async (url: string) => {
+      urls.push(url);
+      return {
+        status: 200,
+        statusText: 'OK',
+        data: Readable.from([Buffer.from('bytes')]),
+        headers: { 'content-type': 'application/pdf' },
+      };
+    },
+  } as unknown as HttpClient;
+
+  return { client, urls };
+}
+
+/** An attachment carrying both a `downloadUrl` and a `contentUrl`. */
+function attachmentWithDownloadUrl(over: Partial<Attachment> = {}): Attachment {
+  return contentUrlOnlyAttachment({
+    content: { downloadUrl: DOWNLOAD_URL, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
+    ...over,
+  });
+}
+
+describe('FilesAccessor on an agentic user\'s turn', () => {
+  // An agentic user's turn reads through Graph via the file's `contentUrl`, so `list()` follows the Graph route.
+  const log = new ConsoleLogger('FilesAccessor.agentic.spec');
+
+  it.each(['personal', 'groupChat', 'channel'])('lists it in %s, and download() reads it through Graph', async (scope) => {
+    const { client, urls } = recordingClient();
+    const accessor = new FilesAccessor(activityWith([attachmentWithDownloadUrl()], scope), log, client, agenticCredential);
+
+    const files = await accessor.list();
     expect(files).toHaveLength(1);
+
+    await files[0].download();
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain('/shares/');
+    expect(urls).not.toContain(DOWNLOAD_URL);
   });
 
+  it.each(['personal', 'groupChat', 'channel'])('lists a file with only a contentUrl in %s', async (scope) => {
+    const accessor = new FilesAccessor(activityWith([contentUrlOnlyAttachment()], scope), log, undefined, agenticCredential);
+    const files = await accessor.list();
+
+    expect(files).toHaveLength(1);
+    expect(files[0].scope).toBe(scope);
+    expect(files[0].contentUrl).toBe('https://contoso.sharepoint.com/personal/a/Documents/report.pdf');
+  });
+
+  it('skips a file with no contentUrl', async () => {
+    for (const scope of ['personal', 'groupChat', 'channel']) {
+      const attachment = attachmentWithDownloadUrl({ contentUrl: undefined });
+      const accessor = new FilesAccessor(activityWith([attachment], scope), log, undefined, agenticCredential);
+
+      expect(await accessor.list()).toHaveLength(0);
+    }
+  });
+
+  it('lists a file with a contentUrl even when another content field is wrong-typed', async () => {
+    const attachment = contentUrlOnlyAttachment({
+      content: { downloadUrl: 42, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
+    } as unknown as Partial<Attachment>);
+    const accessor = new FilesAccessor(activityWith([attachment], 'groupChat'), log, undefined, agenticCredential);
+
+    expect(await accessor.list()).toHaveLength(1);
+  });
+
+  it('skips content that failed to parse', async () => {
+    const attachment = contentUrlOnlyAttachment({ content: 'not-an-object' });
+    const accessor = new FilesAccessor(activityWith([attachment]), log, undefined, agenticCredential);
+
+    expect(await accessor.list()).toHaveLength(0);
+  });
+
+  it('skips a scope it does not recognize', async () => {
+    const accessor = new FilesAccessor(activityWith([attachmentWithDownloadUrl()], 'meeting'), log, undefined, agenticCredential);
+
+    expect(await accessor.list()).toHaveLength(0);
+  });
+});
+
+describe('FilesAccessor on a bot turn, reading a file', () => {
+  const log = new ConsoleLogger('FilesAccessor.agentic.spec');
+
+  it('lists a personal file, and download() reads it from the downloadUrl', async () => {
+    const { client, urls } = recordingClient();
+    const accessor = new FilesAccessor(activityWith([attachmentWithDownloadUrl()]), log, client, appCredential);
+
+    const files = await accessor.list();
+    expect(files).toHaveLength(1);
+
+    await files[0].download();
+    expect(urls).toEqual([DOWNLOAD_URL]);
+  });
+
+  it('still lists a file with only a downloadUrl', async () => {
+    const attachment = attachmentWithDownloadUrl({ contentUrl: undefined });
+
+    expect(await new FilesAccessor(activityWith([attachment]), log, undefined, appCredential).list()).toHaveLength(1);
+  });
+});
+
+describe('FilesAccessor on an agentic turn that is not an agentic user\'s', () => {
+  // Only an agentic user reads through Graph. Any other agentic identity gets no Graph credential, so its turn reads files as any turn with no credential does.
+  const log = new ConsoleLogger('FilesAccessor.agentic.spec');
+
+  it('lists a personal file, and download() reads it from the downloadUrl, not through Graph', async () => {
+    const { client, urls } = recordingClient();
+    const accessor = new FilesAccessor(activityWith([attachmentWithDownloadUrl()]), log, client, undefined);
+
+    const files = await accessor.list();
+    expect(files).toHaveLength(1);
+
+    await files[0].download();
+    expect(urls).toEqual([DOWNLOAD_URL]);
+  });
+});
+
+describe('FilesAccessor with no SharePoint credential, for a download URL that isn\'t pre-authorized', () => {
+  const log = new ConsoleLogger('FilesAccessor.agentic.spec');
+  const attachment = attachmentWithDownloadUrl({
+    content: { downloadUrl: 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1', fileType: 'pdf' },
+  });
+
+  async function reasonFor(recipient?: object) {
+    const { client, urls } = recordingClient();
+    const activity = activityWith([attachment]);
+    activity.channelId = 'msteams';
+    if (recipient) {
+      activity.recipient = recipient as typeof activity.recipient;
+    }
+
+    const [file] = await new FilesAccessor(activity, log, client).list();
+    const error = await file.download().catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileSharePointTokenError);
+    expect(urls).toEqual([]);
+    return (error as FileSharePointTokenError).reason;
+  }
+
+  it('gives noCredential when built directly without a credential on a bot turn', async () => {
+    expect(await reasonFor({ id: 'bot', name: 'bot', role: 'bot' })).toBe('noCredential');
+  });
+
+  it('gives agenticIdentity when the recipient has an agentic ID', async () => {
+    expect(await reasonFor({ id: 'agent', name: 'agent', agenticAppId: 'agentic-app-id' })).toBe('agenticIdentity');
+  });
+
+  it('stops with a FileError and no request when the turn isn\'t from Teams', async () => {
+    const { client, urls } = recordingClient();
+    const activity = activityWith([attachment]);
+    activity.channelId = 'webchat';
+
+    const [file] = await new FilesAccessor(activity, log, client).list();
+    const error = await file.download().catch((err: unknown) => err);
+
+    expect((error as object).constructor).toBe(FileError);
+    expect((error as Error).message).toContain('the turn isn\'t from Teams');
+    expect(urls).toEqual([]);
+  });
 });

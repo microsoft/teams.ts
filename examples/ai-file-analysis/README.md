@@ -50,6 +50,8 @@ AZURE_OPENAI_MODEL_DEPLOYMENT_NAME=<deployment-name>
 AZURE_OPENAI_API_VERSION=2024-10-21
 ```
 
+To download files, the bot also needs a credential for file downloads. Set `MANAGED_IDENTITY_CLIENT_ID` for a federated identity credential (FIC), or `CLIENT_CERTIFICATE_PATH` for a certificate. SharePoint doesn't support tokens issued for a client secret for file downloads. Starting March 1, 2027, they get HTTP 401. The bot keeps using its client secret for everything else. A bot that authenticates with its own managed identity needs nothing more. Without one, only pre-authorized download URLs are fetched. See [Configure a download credential for traditional bots](https://microsoft.github.io/teams-sdk/typescript/in-depth-guides/file-handling/receiving-files#configure-a-download-credential-for-traditional-bots).
+
 Run:
 
 ```bash
@@ -64,21 +66,23 @@ npm run dev --workspace=@examples/ai-file-analysis
 4. Unsupported files get the basic Adaptive Card. No model call is made for them.
 5. Supported files become OpenAI content parts and are sent in a single request, and the reply is streamed to Teams.
 
-Image bytes are sent inline as a data URI rather than as a link, so the pre-authorized `tempauth` download URL is never handed to the model.
+Image bytes are sent inline as a data URI rather than as a link, so the download URL is never handed to the model.
 
 ## Where the bytes come from
 
-A file arrives as metadata, not as bytes. Which route turns that metadata into bytes depends on the shape of the attachment and, outside 1:1 chats, on who is reading it.
+A file arrives as metadata, not as bytes. Which route turns that metadata into bytes depends on who is reading it.
 
-- **A bot reads through the pre-authorized download URL.** Teams provides a URL on the attachment and the SDK fetches it directly, with no tokens attached, shown in this example.
-- **An agentic user reads through Microsoft Graph.** Agentic users never receive a pre-authorized URL, so the SDK resolves the file through Graph's `/shares` endpoint using the agent's own credential.
+- **A bot reads through the download URL.** Teams provides a URL on the attachment and the SDK fetches it directly, shown in this example. It sends a SharePoint token for the bot with the request when it can get one (see [Setup](#setup)). Without one, it only fetches a pre-authorized download URL.
+- **An agentic user reads through Microsoft Graph.** The SDK resolves the file through Graph's `/shares` endpoint using the agent's own credential.
 - **A pasted image reads through the Bot API.** The SDK downloads it with the same token the app uses to reply in that conversation, not Graph. Some image formats, such as BMP and AVIF, cannot be converted by the Teams service, so Teams shows a placeholder, and they cannot be downloaded. For those, `download()` throws `InlineImageTransformationError`. Teams saves a pasted GIF as a static PNG, so it is listed as `.gif` and `image/gif` but downloads as a PNG.
 
 ### The download URL expires, and that is final
 
-A pre-authorized URL is short-lived, on the order of an hour, and the exact lifetime varies per URL, so do not depend on a number. Once it lapses `download()` raises `FileUrlExpiredError` and those bytes are unreachable: the file has to be sent again.
+A download URL is short-lived, on the order of an hour, and the exact lifetime varies per URL, so do not depend on a number. Once it lapses `download()` raises `FileUrlExpiredError` and those bytes are unreachable: the file has to be sent again.
 
 So download when the file arrives, as this sample does, instead of storing an `IIncomingFile` to read later. Anything that delays the read can outlive the URL: a job queue, a retry with backoff, or a step that waits on a person.
+
+Not every refusal means the URL expired. When the bot sent its SharePoint token, `FileUrlExpiredError` is thrown only when the URL's own expiry says it has passed, and any other `401` or `403`, including one whose expiry can't be read, throws `FileAccessError` with actor `app`. When no token was sent, a `401` or `403` throws `FileUrlExpiredError` unless the URL's expiry is known not to have passed. When the URL hasn't expired, sending the file again likely won't help. A missing file, throttling, and other error statuses raise `FileDownloadError`, a plain `Error` rather than a `FileError`. If the bot can't get a SharePoint token for a URL that needs one, `download()` raises `FileSharePointTokenError` and sends nothing.
 
 ### Agentic users
 

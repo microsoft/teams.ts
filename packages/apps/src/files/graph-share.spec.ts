@@ -75,7 +75,7 @@ describe('buildDriveItemContentUrl', () => {
 
 describe('graph host root safety', () => {
   it('refuses an http root, because the request carries a bearer token', () => {
-    // The download URL is already required to be https and carries no bearer. This one does, so it gets at least the
+    // The download URL is already required to be https. This one carries a Graph token, so it gets at least the
     // same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
     expect(() => buildDriveItemContentUrl('https://a.example/b', 'http://graph.microsoft.com')).toThrow(/must use https/);
   });

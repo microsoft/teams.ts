@@ -9,6 +9,8 @@ export const APP_SPAN_NAMES = {
   stateLoad: 'microsoft.teams.state.load',
   stateSave: 'microsoft.teams.state.save',
   stateDelete: 'microsoft.teams.state.delete',
+  authOutbound: 'microsoft.teams.auth.outbound',
+  filesDownload: 'microsoft.teams.files.download',
 } as const;
 
 /**
@@ -25,6 +27,9 @@ export const APP_METRIC_NAMES = {
   oauthOperations: 'microsoft.teams.oauth.operations',
   oauthOperationDuration: 'microsoft.teams.oauth.operation.duration',
   oauthErrors: 'microsoft.teams.oauth.errors',
+  authCredentials: 'microsoft.teams.auth.credentials',
+  appTokenClientSecretSharePoint: 'microsoft.teams.auth.app_token.client_secret_sharepoint',
+  filesDownloadRequests: 'microsoft.teams.files.download.requests',
 } as const;
 
 /**
@@ -48,6 +53,22 @@ export const APP_ATTRIBUTE_NAMES = {
   oauthCallbackInvoked: 'oauth.callback.invoked',
   oauthErrorType: 'oauth.error.type',
   oauthFailureCode: 'oauth.failure.code',
+  authFlow: 'auth.flow',
+  authScope: 'auth.scope',
+  authCredentialUse: 'auth.credential.use',
+  authCredentialKind: 'auth.credential.kind',
+  authCertificateSource: 'auth.certificate.source',
+  authTenantSource: 'auth.tenant.source',
+  authTokenResult: 'auth.token.result',
+  authErrorCode: 'auth.error.code',
+  filesDownloadToken: 'files.download.token',
+  filesDownloadNoTokenReason: 'files.download.no_token_reason',
+  filesDownloadUrlPreAuthorized: 'files.download.url.pre_authorized',
+  filesDownloadUrlExpired: 'files.download.url.expired',
+  filesDownloadStopped: 'files.download.stopped',
+  filesDownloadErrorReason: 'files.download.error_reason',
+  filesDownloadErrorCode: 'files.download.error_code',
+  httpResponseStatusCode: 'http.response.status_code',
 } as const;
 
 /**
@@ -97,6 +118,115 @@ export const APP_OAUTH_RESULT = {
 export const APP_OAUTH_ERROR_TYPE = {
   httpError: 'http_error',
   exception: 'exception',
+} as const;
+
+/**
+ * @internal
+ * Private auth flow values used by Teams apps diagnostics instrumentation.
+ */
+export const APP_AUTH_FLOW = {
+  appOnly: 'app_only',
+} as const;
+
+/**
+ * @internal
+ * What a credential is used for: the bot's tokens, or the SharePoint tokens the file helpers send.
+ */
+export const APP_AUTH_CREDENTIAL_USE = {
+  main: 'main',
+  sharePoint: 'sharepoint',
+} as const;
+
+/**
+ * @internal
+ * The kinds of credential. `none` means there isn't one.
+ */
+export const APP_AUTH_CREDENTIAL_KIND = {
+  clientSecret: 'client_secret',
+  certificate: 'certificate',
+  federatedIdentity: 'federated_identity',
+  managedIdentity: 'managed_identity',
+  tokenFunction: 'token_function',
+  none: 'none',
+} as const;
+
+/** @internal */
+export type AppAuthCredentialKind = (typeof APP_AUTH_CREDENTIAL_KIND)[keyof typeof APP_AUTH_CREDENTIAL_KIND];
+
+/**
+ * @internal
+ * Where a certificate comes from: a PEM or PFX file, or a base64-encoded PFX.
+ */
+export const APP_AUTH_CERTIFICATE_SOURCE = {
+  pem: 'pem',
+  pfx: 'pfx',
+  base64: 'base64',
+} as const;
+
+/**
+ * @internal
+ * Whether a token request got a token, got none without an error, or failed.
+ */
+export const APP_AUTH_TOKEN_RESULT = {
+  acquired: 'acquired',
+  none: 'none',
+  failed: 'failed',
+} as const;
+
+/**
+ * @internal
+ * Where the tenant for a SharePoint token came from.
+ */
+export const APP_AUTH_TENANT_SOURCE = {
+  attachment: 'attachment',
+  conversation: 'conversation',
+} as const;
+
+/**
+ * @internal
+ * Whether a file download request was sent with a token.
+ */
+export const APP_FILES_DOWNLOAD_TOKEN = {
+  sent: 'sent',
+  notSent: 'not_sent',
+} as const;
+
+/**
+ * @internal
+ * Why a file download had no SharePoint token.
+ */
+export const APP_FILES_DOWNLOAD_NO_TOKEN_REASON = {
+  noCredential: 'no_credential',
+  agenticIdentity: 'agentic_identity',
+  credentialFailed: 'credential_failed',
+  noTenant: 'no_tenant',
+  clientSecretToken: 'client_secret_token',
+  notSharePoint: 'not_sharepoint',
+  notTeams: 'not_teams',
+} as const;
+
+/**
+ * @internal
+ * Why a sent file download request failed. `cancelled` and `network` are a download URL request that got no response: `cancelled` when the caller aborted it, `network` otherwise.
+ */
+export const APP_FILES_DOWNLOAD_ERROR_REASON = {
+  expired: 'expired',
+  refused: 'refused',
+  notFound: 'not_found',
+  throttled: 'throttled',
+  failed: 'failed',
+  cancelled: 'cancelled',
+  network: 'network',
+} as const;
+
+/**
+ * @internal
+ * Whether a refused download URL had expired, read from the URL's expiry. A string, because `unknown` isn't a boolean.
+ */
+export const APP_FILES_DOWNLOAD_URL_EXPIRED = {
+  expired: 'true',
+  fresh: 'false',
+  unknown: 'unknown',
 } as const;
 
 /**

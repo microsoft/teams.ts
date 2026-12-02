@@ -233,6 +233,10 @@ export class App<TPlugin extends IPlugin = IPlugin> {
     this.tokenManager = new TokenManager({
       clientId: this.options.clientId,
       clientSecret: this.options.clientSecret,
+      clientCertificatePath: this.options.clientCertificatePath,
+      clientCertificateBase64: this.options.clientCertificateBase64,
+      clientCertificatePassword: this.options.clientCertificatePassword,
+      sendX5C: this.options.sendX5C,
       tenantId: this.options.tenantId,
       token: this.options.token,
       managedIdentityClientId: this.options.managedIdentityClientId,
@@ -281,6 +285,8 @@ export class App<TPlugin extends IPlugin = IPlugin> {
       eventManager: this.eventManager,
       getAppGraphToken: (tenantId) => this.getAppGraphToken(tenantId),
       getAgenticGraphToken: (identity, tenantId) => this.getAgenticGraphToken(identity, tenantId),
+      getSharePointToken: (scope, tenantId) => this.tokenManager.getSharePointToken(scope, tenantId),
+      getSharePointCredentialKind: () => this.tokenManager.sharePointCredentialKind,
       activitySender: this.activitySender,
       api: this.api,
       client: this.client,
@@ -438,6 +444,8 @@ export class App<TPlugin extends IPlugin = IPlugin> {
     if (this.isInitialized) {
       return;
     }
+
+    this.tokenManager.recordConfiguredCredentials();
 
     // initialize plugins
     await this.pluginManager.init();

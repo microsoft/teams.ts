@@ -1,6 +1,6 @@
 import { AgenticIdentity, IToken } from '@microsoft/teams.api';
 
-import { selectFilesCredential, selectInlineImageCredential } from './files-credential';
+import { isAgenticUserTurn, selectFilesCredential, selectInlineImageCredential, selectSharePointCredential } from './files-credential';
 
 /** Minimal stand-in for a token; only `toString()` is consumed by the credential. */
 function token(value: string): IToken {
@@ -14,43 +14,73 @@ const AGENTIC: AgenticIdentity = {
   tenantId: 'tenant-1',
 };
 
-describe('selectFilesCredential', () => {
-  it('reads as the app when there is no agentic identity', async () => {
-    const credential = selectFilesCredential({
-      tenantId: 'tenant-1',
-      getAppGraphToken: async () => token('app-token'),
-      getAgenticGraphToken: async () => token('agentic-token'),
-    });
+/** An agentic user's recipient, with no blueprint ID. */
+const AGENTIC_USER = { role: 'agenticUser', agenticAppId: 'agentic-app-1', agenticUserId: 'agentic-user-1', tenantId: 'tenant-1' };
 
-    expect(credential.actor).toBe('app');
-    expect(await credential.token()).toBe('app-token');
+/** The identity built from {@link AGENTIC_USER}. */
+const AGENTIC_USER_IDENTITY: AgenticIdentity = {
+  agenticAppBlueprintId: '',
+  agenticAppId: 'agentic-app-1',
+  agenticUserId: 'agentic-user-1',
+  tenantId: 'tenant-1',
+};
+
+describe('selectFilesCredential', () => {
+  it('builds none on a turn that is not an agentic user\'s', () => {
+    // Such a turn reads files from their `downloadUrl`, so it needs no Graph token.
+    const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
+
+    expect(selectFilesCredential({ tenantId: 'tenant-1', recipient: { role: 'bot' }, getAgenticGraphToken })).toBeUndefined();
+    expect(selectFilesCredential({ tenantId: 'tenant-1', getAgenticGraphToken })).toBeUndefined();
+    expect(getAgenticGraphToken).not.toHaveBeenCalled();
   });
 
-  it('reads as the agentic user when an agentic identity is present', async () => {
+  it('reads as the agentic user on an agentic user\'s turn whose recipient has no blueprint ID', async () => {
     // The seam every other file test assumes. Supplying a credential directly, as those tests do, would leave them all passing even if this branch were inverted, and the resulting failure would look like a consent problem rather than a wrong-identity problem.
     const credential = selectFilesCredential({
-      agenticIdentity: AGENTIC,
+      recipient: AGENTIC_USER,
       tenantId: 'tenant-1',
-      getAppGraphToken: async () => token('app-token'),
       getAgenticGraphToken: async () => token('agentic-token'),
-    });
+    })!;
 
     expect(credential.actor).toBe('agenticUser');
     expect(await credential.token()).toBe('agentic-token');
   });
 
-  it('never falls back to the app token for an agentic identity', async () => {
-    // An app token sees a different set than what was shared with the agent, so a silent fallback would 403 on exactly the agent's own files.
-    const getAppGraphToken = jest.fn(async () => token('app-token'));
+  it.each<[string, AgenticIdentity]>([
+    ['an agent instance with no user', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: 'agentic-app-1' }],
+    ['a blueprint alone', { agenticAppBlueprintId: 'blueprint-1' }],
+    ['empty IDs', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: '', agenticUserId: '' }],
+    ['null IDs', { agenticAppBlueprintId: 'blueprint-1', agenticAppId: 'agentic-app-1', agenticUserId: null }],
+  ])('builds none for an agentic identity on a turn that is not an agentic user\'s: %s', (_, agenticIdentity) => {
+    const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
+
+    expect(
+      selectFilesCredential({ agenticIdentity, recipient: { role: 'bot' }, tenantId: 'tenant-1', getAgenticGraphToken })
+    ).toBeUndefined();
+    expect(getAgenticGraphToken).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, { agenticAppId?: string; agenticUserId?: string }, string]>([
+    ['no agentic app ID', { agenticUserId: 'agentic-user-1' }, 'no agentic app ID'],
+    ['no agentic user ID', { agenticAppId: 'agentic-app-1' }, 'no agentic user ID'],
+    ['neither ID', {}, 'no agentic app ID or agentic user ID'],
+    ['empty IDs', { agenticAppId: '', agenticUserId: '' }, 'no agentic app ID or agentic user ID'],
+  ])('reads as the agentic user, with no token, on an agentic user\'s turn whose recipient has %s', async (_, ids, missing) => {
+    // No credential would let the files code read the turn as a bot's. An agentic user credential that cannot produce a token keeps the read as the agentic user, where it fails before any request.
+    const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
 
     const credential = selectFilesCredential({
-      agenticIdentity: AGENTIC,
-      getAppGraphToken,
-      getAgenticGraphToken: async () => null,
+      recipient: { role: 'agenticUser', ...ids },
+      tenantId: 'tenant-1',
+      getAgenticGraphToken,
     });
 
-    expect(await credential.token()).toBeUndefined();
-    expect(getAppGraphToken).not.toHaveBeenCalled();
+    expect(credential?.actor).toBe('agenticUser');
+    await expect(credential!.token()).rejects.toThrow(
+      `the activity is an agentic user's turn but its recipient has ${missing}, so no token was requested`
+    );
+    expect(getAgenticGraphToken).not.toHaveBeenCalled();
   });
 
   it('passes the agentic identity through unchanged', async () => {
@@ -58,107 +88,150 @@ describe('selectFilesCredential', () => {
 
     await selectFilesCredential({
       agenticIdentity: AGENTIC,
-      getAppGraphToken: async () => null,
+      recipient: { ...AGENTIC_USER, agenticAppBlueprintId: 'blueprint-1' },
       getAgenticGraphToken,
-    }).token();
+    })!.token();
 
     expect(getAgenticGraphToken).toHaveBeenCalledWith(AGENTIC, undefined);
   });
 
-  it('resolves the agentic token against the activity tenant', async () => {
-    // `AgenticIdentity.tenantId` is optional, and acquisition falls back to the app's *configured* tenant. Without the activity tenant, a multi-tenant app can ask for a token in the wrong tenant, so this pins that it is handed over.
+  it('builds the identity from the recipient\'s IDs when it has no blueprint ID', async () => {
     const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
 
     await selectFilesCredential({
-      agenticIdentity: AGENTIC,
-      tenantId: 'tenant-42',
-      getAppGraphToken: async () => null,
+      recipient: AGENTIC_USER,
       getAgenticGraphToken,
-    }).token();
+    })!.token();
 
-    expect(getAgenticGraphToken).toHaveBeenCalledWith(AGENTIC, 'tenant-42');
+    expect(getAgenticGraphToken).toHaveBeenCalledWith(AGENTIC_USER_IDENTITY, undefined);
   });
 
-  it('resolves the app token against the activity tenant', async () => {
-    const getAppGraphToken = jest.fn(async () => token('app-token'));
+  it('resolves the agentic token against the activity tenant', async () => {
+    // The identity's `tenantId` is optional, and acquisition falls back to the app's *configured* tenant. Without the activity tenant, a multi-tenant app can ask for a token in the wrong tenant, so this pins that it is handed over.
+    const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
 
     await selectFilesCredential({
+      recipient: AGENTIC_USER,
       tenantId: 'tenant-42',
-      getAppGraphToken,
-      getAgenticGraphToken: async () => null,
-    }).token();
+      getAgenticGraphToken,
+    })!.token();
 
-    expect(getAppGraphToken).toHaveBeenCalledWith('tenant-42');
+    expect(getAgenticGraphToken).toHaveBeenCalledWith(AGENTIC_USER_IDENTITY, 'tenant-42');
   });
 
-  it('forwards the activity tenant when there is one', async () => {
-    const getAppGraphToken = jest.fn(async () => token('app-token'));
-
-    await selectFilesCredential({
-      tenantId: 'tenant-abc',
-      getAppGraphToken,
-      getAgenticGraphToken: async () => null,
-    }).token();
-
-    expect(getAppGraphToken).toHaveBeenCalledWith('tenant-abc');
-  });
-
-  it('leaves tenant resolution to the app when the activity carries none', async () => {
-    const getAppGraphToken = jest.fn(async () => token('app-token'));
-
-    await selectFilesCredential({
-      getAppGraphToken,
-      getAgenticGraphToken: async () => null,
-    }).token();
-
-    // Not `'common'`. Resolving here would short-circuit the app's own chain, which prefers the bot's configured
-    // tenant before falling back, and would diverge from teams.py.
-    expect(getAppGraphToken).toHaveBeenCalledWith(undefined);
-  });
-
-  it('carries the Graph host root alongside the token, for both actors', async () => {
+  it('carries the Graph host root alongside the token', async () => {
     // Keeping the token and its destination on one object removes the failure mode where a new code path wires one through and forgets the other.
-    const args = {
+    const credential = selectFilesCredential({
+      recipient: AGENTIC_USER,
       graphBaseUrlRoot: 'https://graph.microsoft.us',
-      getAppGraphToken: async () => token('app-token'),
       getAgenticGraphToken: async () => token('agentic-token'),
-    };
+    });
 
-    expect(selectFilesCredential(args).baseUrlRoot).toBe('https://graph.microsoft.us');
-    expect(selectFilesCredential({ ...args, agenticIdentity: AGENTIC }).baseUrlRoot).toBe(
-      'https://graph.microsoft.us'
-    );
+    expect(credential?.baseUrlRoot).toBe('https://graph.microsoft.us');
   });
 
   it('leaves the host root unset when the cloud supplies none, so the public default applies', async () => {
     const credential = selectFilesCredential({
-      getAppGraphToken: async () => token('app-token'),
+      recipient: AGENTIC_USER,
       getAgenticGraphToken: async () => null,
-    });
+    })!;
 
     expect(credential.baseUrlRoot).toBeUndefined();
   });
 
   it('acquires no token until one is asked for', async () => {
     // A turn that never touches files should never pay for a token.
-    const getAppGraphToken = jest.fn(async () => token('app-token'));
     const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
 
-    selectFilesCredential({ agenticIdentity: AGENTIC, getAppGraphToken, getAgenticGraphToken });
-    selectFilesCredential({ getAppGraphToken, getAgenticGraphToken });
+    selectFilesCredential({ recipient: AGENTIC_USER, getAgenticGraphToken });
 
-    expect(getAppGraphToken).not.toHaveBeenCalled();
     expect(getAgenticGraphToken).not.toHaveBeenCalled();
   });
 
-  it('reports no token rather than throwing when the app has no credentials', async () => {
+  it('reports no token rather than throwing when none is acquired', async () => {
     // Surfaces downstream as a typed `FileCredentialError` before any HTTP call is made.
     const credential = selectFilesCredential({
-      getAppGraphToken: async () => null,
+      recipient: AGENTIC_USER,
       getAgenticGraphToken: async () => null,
-    });
+    })!;
 
     expect(await credential.token()).toBeUndefined();
+  });
+});
+
+describe('isAgenticUserTurn', () => {
+  it.each(['agenticUser', 'AgenticUser', 'AGENTICUSER'])('is true for the role %s alone', (role) => {
+    expect(isAgenticUserTurn({ role })).toBe(true);
+  });
+
+  it('is true for an agentic user ID alone, so the role is not required', () => {
+    expect(isAgenticUserTurn({ agenticUserId: 'agentic-user-1' })).toBe(true);
+  });
+
+  it('is true for both', () => {
+    expect(isAgenticUserTurn({ agenticUserId: 'agentic-user-1', role: 'agenticUser' })).toBe(true);
+  });
+
+  it('is false for neither', () => {
+    expect(isAgenticUserTurn(undefined)).toBe(false);
+    expect(isAgenticUserTurn({})).toBe(false);
+    expect(isAgenticUserTurn({ role: 'bot' })).toBe(false);
+  });
+
+  it('is false for an agent instance with no user', () => {
+    expect(isAgenticUserTurn({ role: 'agenticAppInstance' })).toBe(false);
+  });
+
+  it('is false for an empty agentic user ID', () => {
+    expect(isAgenticUserTurn({ agenticUserId: '', role: 'bot' })).toBe(false);
+  });
+});
+
+describe('selectSharePointCredential', () => {
+  it.each([
+    ['an agentic user\'s turn', { agenticAppId: 'agentic-app-1', agenticUserId: 'agentic-user-1', agenticAppBlueprintId: 'blueprint-1' }],
+    ['the agenticUser role alone', { role: 'agenticUser' }],
+    ['an agentic app ID alone', { agenticAppId: 'agentic-app-1' }],
+    ['a blueprint ID alone', { agenticAppBlueprintId: 'blueprint-1' }],
+    ['an agent instance with no user', { agenticAppId: 'agentic-app-1', agenticAppBlueprintId: 'blueprint-1' }],
+  ])('builds none for %s, so the bot\'s token is never sent on an agent\'s behalf', (_case, recipient) => {
+    const getSharePointToken = jest.fn(async () => token('sp-token'));
+
+    expect(selectSharePointCredential({ channelId: 'msteams', recipient, tenantId: 'tenant-1', getSharePointToken })).toBeUndefined();
+    expect(getSharePointToken).not.toHaveBeenCalled();
+  });
+
+  it.each([['webchat'], ['directline'], ['msteamsx'], [''], [undefined]])(
+    'builds none off Teams, on channel %p, because the sender controls the attachment',
+    (channelId) => {
+      const getSharePointToken = jest.fn(async () => token('sp-token'));
+
+      expect(selectSharePointCredential({ channelId, tenantId: 'tenant-1', getSharePointToken })).toBeUndefined();
+      expect(getSharePointToken).not.toHaveBeenCalled();
+    }
+  );
+
+  it('builds one on a Teams sub-channel', () => {
+    const credential = selectSharePointCredential({ channelId: 'msteams:COPILOT', tenantId: 'tenant-1', getSharePointToken: async () => token('sp-token') });
+
+    expect(credential).toBeDefined();
+  });
+
+  it('carries the conversation tenant and acquires the SharePoint token for the scope and tenant it is asked for, only when asked', async () => {
+    const getSharePointToken = jest.fn(async () => token('sp-token'));
+
+    const credential = selectSharePointCredential({ channelId: 'msteams', recipient: { role: 'bot' }, tenantId: 'tenant-42', getSharePointToken });
+
+    expect(credential?.conversationTenantId).toBe('tenant-42');
+    expect(getSharePointToken).not.toHaveBeenCalled();
+    expect(await credential?.token('https://contoso.sharepoint.com/.default', 'file-tenant')).toBe('sp-token');
+    expect(getSharePointToken).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'file-tenant');
+  });
+
+  it('reports no token when the app has none', async () => {
+    const credential = selectSharePointCredential({ channelId: 'msteams', getSharePointToken: async () => null });
+
+    expect(await credential?.token('https://contoso.sharepoint.com/.default', 'tenant-1')).toBeUndefined();
   });
 });
 

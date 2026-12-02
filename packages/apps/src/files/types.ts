@@ -134,7 +134,7 @@ export interface IIncomingFile {
  * "Files" is a filter over the raw `ctx.activity.attachments` array.
  *
  * - Uploaded files arrive with `contentType` set to `file.download.info` and file metadata rather than the attachment's bytes themselves.
- * The metadata names where the bytes live: a pre-authorized `downloadUrl` when issued, otherwise a `contentUrl` resolvable by Graph.
+ * The metadata names where the bytes live: a `downloadUrl`, a `contentUrl` resolvable by Graph, or both. On an agentic user's turn a file is read through Graph via its `contentUrl`. On any other turn it is read from its `downloadUrl`, and a file without one is not listed.
  * What matters is how the content arrived, not its MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.
  *
  * - Images pasted inline into the message are included, with {@link IIncomingFile.attachmentStyle} set to `inlineImage`.

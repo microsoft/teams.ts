@@ -1,13 +1,45 @@
 import { Readable } from 'stream';
 
+import { SpanKind } from '@opentelemetry/api';
+import type { Attributes, Span } from '@opentelemetry/api';
+import { CanceledError } from 'axios';
+
 import { ConversationType } from '@microsoft/teams.api';
 import { Client as HttpClient, ILogger } from '@microsoft/teams.common';
 
 import {
+  APP_ATTRIBUTE_NAMES,
+  APP_AUTH_CREDENTIAL_KIND,
+  APP_AUTH_CREDENTIAL_USE,
+  APP_AUTH_FLOW,
+  APP_AUTH_TENANT_SOURCE,
+  APP_AUTH_TOKEN_RESULT,
+  APP_FILES_DOWNLOAD_ERROR_REASON,
+  APP_FILES_DOWNLOAD_NO_TOKEN_REASON,
+  APP_FILES_DOWNLOAD_TOKEN,
+  APP_FILES_DOWNLOAD_URL_EXPIRED,
+  APP_SPAN_NAMES,
+  AppAuthCredentialKind,
+} from '../diagnostics/constants';
+import {
+  entraErrorCodeOf,
+  getTeamsBotApplicationTracer,
+  recordTeamsBotApplicationException,
+  recordTeamsBotFilesDownloadRequest,
+} from '../diagnostics/helpers';
+import { isSharePointScope } from '../token-manager';
+
+import { downloadUrlExpiry, PRE_AUTHORIZED_PARAM } from './download-url-expiry';
+import {
   FileAccessError,
   FileActor,
   FileCredentialError,
+  FileDownloadError,
+  FileDownloadReason,
+  FileError,
   FileScopeNotSupportedError,
+  FileSharePointTokenError,
+  FileSharePointTokenReason,
   FileUrlExpiredError,
   InlineImageAccessError,
   InlineImageTransformationError,
@@ -17,6 +49,9 @@ import { AttachmentStyle } from './types';
 
 /** How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter. */
 const ERROR_BODY_LIMIT = 2048;
+
+/** How long an error body is waited on. It only refines the error, so a host that sends the status and then stalls the body must not hold the failure back. */
+const ERROR_BODY_TIMEOUT_MS = 5_000;
 
 /**
  * Pull the human-readable part out of a Graph error envelope, falling back to the raw text.
@@ -56,6 +91,11 @@ function extractServiceErrorCode(raw?: string): string | undefined {
   }
 }
 
+/** Whether a response's content type is JSON, including `+json` types and SharePoint's `application/json;odata=…`. */
+function isJsonContentType(contentType?: string): boolean {
+  return !!contentType && /[/+]json\b/i.test(contentType);
+}
+
 function truncate(text: string): string | undefined {
   const collapsed = text.replace(/\s+/g, ' ').trim();
 
@@ -89,24 +129,41 @@ async function readBoundedUtf8(chunks: AsyncIterable<Uint8Array>): Promise<strin
   return Buffer.concat(kept).toString('utf8');
 }
 
-/** Iterate a web stream so {@link readBoundedUtf8} can stop early, which `Response.text()` gives no opportunity to do. */
-async function* streamChunks(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = stream.getReader();
+/** Iterate a web stream's reader so {@link readBoundedUtf8} can stop early, which `Response.text()` gives no opportunity to do. */
+async function* streamChunks(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<Uint8Array> {
+  for (;;) {
+    const { done, value } = await reader.read();
+
+    if (done) {
+      return;
+    }
+
+    if (value) {
+      yield value;
+    }
+  }
+}
+
+/**
+ * Read an error body with {@link readBoundedUtf8}, giving up after {@link ERROR_BODY_TIMEOUT_MS}.
+ *
+ * `release` ends the read and frees the connection. It runs on the deadline and again once the read is over, since a body that ran past the limit or the deadline wasn't read to its end. Past the deadline the body is `undefined`, so the error is classified from the status alone.
+ */
+async function readErrorBodyWithin(chunks: AsyncIterable<Uint8Array>, release: () => void): Promise<string | undefined> {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    release();
+  }, ERROR_BODY_TIMEOUT_MS);
 
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-
-      if (done) {
-        return;
-      }
-
-      if (value) {
-        yield value;
-      }
-    }
+    const text = await readBoundedUtf8(chunks);
+    return timedOut ? undefined : truncate(text);
+  } catch {
+    return undefined;
   } finally {
-    reader.releaseLock();
+    clearTimeout(timer);
+    release();
   }
 }
 
@@ -122,12 +179,16 @@ export type FileFetch = (
  * The minimal file description the download dispatcher needs to open a byte stream.
  */
 export type FileFetchTarget = {
-  /** Conversation scope; the dispatcher is keyed on this. */
+  /** Conversation scope. */
   scope: ConversationType;
-  /** Short-lived, pre-authorized download URL (personal scope). */
+  /** Short-lived download URL (personal scope). */
   downloadUrl?: string;
   /**
-   * Browsable URL to the item, used as the Graph sharing locator when no `downloadUrl` is present.
+   * The tenant to acquire the SharePoint token for `downloadUrl` in, from the attachment. When absent, {@link SharePointCredential.conversationTenantId} is used.
+   */
+  tenantId?: string;
+  /**
+   * Browsable URL to the item, used to read it through Graph on an agentic user's turn.
    */
   contentUrl?: string;
   /** MIME type reported by the incoming file, used as a fallback when the response omits one. */
@@ -174,6 +235,35 @@ export type BotApiCredential = {
    */
   serviceUrl?: string;
 };
+
+/**
+ * Supplies the bot's app-only SharePoint token for a personal file's `downloadUrl`.
+ *
+ * Built only for a turn without an agentic identity. Resolved at fetch time, so a turn that never downloads a file never acquires one.
+ */
+export type SharePointCredential = {
+  /** The conversation's tenant, used when the attachment carries no `tenantId`. */
+  conversationTenantId?: string;
+  /** The kind of credential the token comes from, as reported in telemetry. `none` means no token is ever available. */
+  kind?: AppAuthCredentialKind;
+  /**
+   * Acquires an app-only token for `scope` in `tenantId`. `undefined` means no token is available.
+   *
+   * Throws {@link ClientSecretSharePointTokenError} when the token it got was issued for a client secret.
+   */
+  token: (scope: string, tenantId: string) => Promise<string | undefined>;
+};
+
+/**
+ * @internal
+ * Thrown by {@link SharePointCredential.token} when the token it got was issued for a client secret. SharePoint doesn't support tokens issued for a client secret for file downloads, so the token isn't sent, and only a pre-authorized download URL is fetched.
+ */
+export class ClientSecretSharePointTokenError extends Error {
+  constructor() {
+    super('the SharePoint token was issued for a client secret, which SharePoint doesn\'t support for file downloads, so it isn\'t sent');
+    this.name = 'ClientSecretSharePointTokenError';
+  }
+}
 
 /**
  * Whether `url` is under `serviceUrl`: both https, the same origin, and a path starting with the service URL's path, compared case-sensitively.
@@ -224,13 +314,22 @@ export type OpenedFileStream = {
  */
 export type OpenFileStreamOptions = {
   priorFetchSucceeded?: boolean;
-  /** Credential used for the Graph fetch path. Absent means no Graph route is available, so an expired URL cannot be recovered. */
+  /** Identity used to read the file through Graph. On an agentic user's turn the file is always read this way. */
   credential?: GraphCredential;
   /**
    * Credential used for inline images.
    * Absent means inline images cannot be downloaded.
    */
   botApiCredential?: BotApiCredential;
+  /**
+   * Credential for a personal file's `downloadUrl` on a bot turn.
+   * When absent, only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request. Every agentic turn has none, so the bot's token is never sent on an agent's behalf.
+   */
+  sharePointCredential?: SharePointCredential;
+  /** Whether the turn is known to be agentic: its recipient has an agentic ID. With the Graph credential's actor, says why there's no SharePoint credential. */
+  agenticTurn?: boolean;
+  /** Whether the turn is from Teams. When `false`, says why there's no SharePoint credential. */
+  teamsTurn?: boolean;
   /**
    * Optional logger. Which route produced the bytes is otherwise invisible from outside, and the two routes fail in different ways, so a developer diagnosing a download has no way to tell them apart without this.
    */
@@ -250,6 +349,8 @@ type TransportResponse = {
   statusText: string;
   ok: boolean;
   contentType?: string;
+  /** The `Retry-After` header's value, when the response had one. */
+  retryAfter?: string;
   stream?: ReadableStream<Uint8Array>;
   /** Releases the underlying socket for responses whose body we are not going to read. */
   discard: () => void;
@@ -258,22 +359,18 @@ type TransportResponse = {
 };
 
 /**
- * Whether a file that arrived with only a `contentUrl` may be read through Graph in this scope, as this actor.
+ * Whether an agentic user's file in this scope may be read through Graph.
  *
- * Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on its `contentUrl` is always one `download()` will open. `personal` is open to every actor. `groupChat` and `channel` are open only to an agentic user, the only identity the platform delivers files to there at this time. Any other scope stays closed.
+ * Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on an agentic user's turn is always one `download()` will open. Open in `personal`, `groupChat` and `channel`. Any other scope stays closed.
  */
-export function isGraphRouteOpen(scope: ConversationType, actor: FileActor | undefined): boolean {
-  if (scope === 'personal') {
-    return true;
-  }
-
-  return actor === 'agenticUser' && (scope === 'groupChat' || scope === 'channel');
+export function isAgenticUserScopeSupported(scope: ConversationType): boolean {
+  return scope === 'personal' || scope === 'groupChat' || scope === 'channel';
 }
 
 /**
- * Open a byte stream for an inbound file, keyed on its conversation scope so every scope's receive path extends this one place rather than branching in callers.
+ * Open a byte stream for an inbound file. The turn's identity picks the route, so every scope's receive path extends this one place rather than branching in callers.
  *
- * `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, each carrying just a `contentUrl`, so they open only through Graph, as {@link isGraphRouteOpen} decides. Everything else throws {@link FileScopeNotSupportedError}.
+ * On an agentic user's turn, a file is read as that user through Graph via its `contentUrl`, in `personal`, `groupChat` and `channel`. On any other turn, a `personal` file is read from its `downloadUrl`. Everything else throws {@link FileScopeNotSupportedError}.
  */
 export async function openFileStream(
   target: FileFetchTarget,
@@ -284,16 +381,35 @@ export async function openFileStream(
     return openInlineImageStream(target, options);
   }
 
+  if (options?.credential?.actor === 'agenticUser') {
+    return openAgenticFileStream(target, options);
+  }
+
   if (target.scope === 'personal') {
     return openPersonalFileStream(target, options);
   }
 
-  // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
-  if (!target.downloadUrl && target.contentUrl && isGraphRouteOpen(target.scope, options?.credential?.actor)) {
-    return openGraphFileStream(target, target.contentUrl, options);
+  throw new FileScopeNotSupportedError(target.scope);
+}
+
+/**
+ * Read a file on an agentic user's turn, through Graph via its `contentUrl`, as the agentic user.
+ *
+ * The bot's SharePoint token is never requested or sent.
+ */
+async function openAgenticFileStream(
+  target: FileFetchTarget,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  if (!isAgenticUserScopeSupported(target.scope)) {
+    throw new FileScopeNotSupportedError(target.scope);
   }
 
-  throw new FileScopeNotSupportedError(target.scope);
+  if (!target.contentUrl) {
+    throw new Error('cannot download file: no content URL is available');
+  }
+
+  return openGraphFileStream(target, target.contentUrl, options);
 }
 
 async function openPersonalFileStream(
@@ -302,48 +418,203 @@ async function openPersonalFileStream(
 ): Promise<OpenedFileStream> {
   const url = target.downloadUrl;
 
-  // The Agentic User case: a browsable `contentUrl` arrives in place of a `downloadUrl`, so Graph is the only route to the bytes.
   if (!url) {
-    if (!target.contentUrl) {
-      throw new Error('cannot download personal file: no download URL is available');
-    }
-
-    return openGraphFileStream(target, target.contentUrl, options);
-  }
-
-  // Unreachable today: the platform's agentic path never sets a download URL, which is the only reason the arm above always fires for an agent. If that ever changes, the bytes still arrive and nothing fails, but they are fetched unauthenticated and attributed to nobody, so the switch away from the agent's own identity would be invisible except in an audit log. Warn rather than reroute: rerouting would ignore a working URL, which is the escalation the automatic-credential rule exists to prevent.
-  if (options?.credential?.actor === 'agenticUser') {
-    options.log?.warn(
-      'an agentic turn received a file carrying a pre-authorized download URL, which the platform did not previously send to agents. The SDK is using that URL, so these bytes are not attributed to the agentic user.'
-    );
+    throw new Error('cannot download personal file: no download URL is available');
   }
 
   if (!/^https:\/\//i.test(url)) {
     throw new Error('cannot download file: download URL must use https');
   }
 
-  const response = await requestFile(url, options);
+  return getTeamsBotApplicationTracer().startActiveSpan(
+    APP_SPAN_NAMES.filesDownload,
+    { kind: SpanKind.INTERNAL },
+    async (span) => {
+      try {
+        return await fetchPersonalFile(url, target, span, options);
+      } catch (err) {
+        recordTeamsBotApplicationException(span, err);
+        throw err;
+      } finally {
+        span.end();
+      }
+    }
+  );
+}
 
+/**
+ * Fetch a personal file's `downloadUrl`, with the bot's app-only SharePoint token when one can be acquired, and record on `span` whether a token was sent and the response's status.
+ *
+ * Without a token, only a pre-authorized URL is sent. Any other URL throws {@link FileSharePointTokenError} without a request, because SharePoint would reject it, or {@link FileError} when the URL isn't on SharePoint or OneDrive. A response whose status isn't a success throws {@link FileUrlExpiredError}, {@link FileAccessError} or {@link FileDownloadError}.
+ */
+async function fetchPersonalFile(
+  url: string,
+  target: FileFetchTarget,
+  span: Span,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  // A caller that already gave up isn't sent a token request either.
+  throwIfCancelled(options?.signal);
+
+  // A token request that's slow or stuck doesn't hold up a caller that gave up. It's left to finish, so its token is cached for the next download.
+  const { token: bearer, noTokenReason, failure } = await untilCancelled(tryResolveSharePointToken(url, target, options), options?.signal);
+  const credentialKind = options?.sharePointCredential
+    ? options.sharePointCredential.kind
+    : APP_AUTH_CREDENTIAL_KIND.none;
+  const preAuthorized = isPreAuthorizedUrl(url);
+  const stopped = noTokenReason !== undefined && !preAuthorized;
+
+  // Low-cardinality only, since the counter shares them. Never the URL, which can carry a credential of its own.
+  const attributes: Attributes = {
+    [APP_ATTRIBUTE_NAMES.filesDownloadToken]: bearer ? APP_FILES_DOWNLOAD_TOKEN.sent : APP_FILES_DOWNLOAD_TOKEN.notSent,
+    [APP_ATTRIBUTE_NAMES.filesDownloadUrlPreAuthorized]: preAuthorized,
+    [APP_ATTRIBUTE_NAMES.filesDownloadStopped]: stopped,
+  };
+  if (noTokenReason) {
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadNoTokenReason] = noTokenReasonAttribute(noTokenReason);
+  }
+  if (credentialKind) {
+    attributes[APP_ATTRIBUTE_NAMES.authCredentialKind] = credentialKind;
+  }
+  span.setAttributes(attributes);
+
+  // Acquiring the token can take a network round trip, so a caller that gave up meanwhile is not sent the request.
+  throwIfCancelled(options?.signal);
+
+  if (stopped) {
+    // Only a pre-authorized URL works without a token. SharePoint would reject any other with a 401 that doesn't say why, so the request isn't sent and the error says why instead.
+    recordTeamsBotFilesDownloadRequest(attributes);
+    if (noTokenReason === 'notSharePoint') {
+      throw new FileError(NOT_SHAREPOINT_MESSAGE);
+    }
+    if (noTokenReason === 'notTeams') {
+      throw new FileError(NOT_TEAMS_MESSAGE);
+    }
+    throw new FileSharePointTokenError(noTokenReason, failure);
+  }
+
+  if (!bearer) {
+    options?.log?.debug('no SharePoint token, so the pre-authorized download URL is sent without one');
+  }
+
+  let response: TransportResponse;
+  try {
+    response = await requestFile(url, options, bearer);
+  } catch (err) {
+    // No response. Only the caller's own signal says the caller cancelled it, so anything else counts as a network failure.
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = options?.signal?.aborted
+      ? APP_FILES_DOWNLOAD_ERROR_REASON.cancelled
+      : APP_FILES_DOWNLOAD_ERROR_REASON.network;
+    span.setAttributes(attributes);
+    recordTeamsBotFilesDownloadRequest(attributes);
+    if (bearer) {
+      hideSentToken(err);
+    }
+    throw err;
+  }
+
+  attributes[APP_ATTRIBUTE_NAMES.httpResponseStatusCode] = response.status;
+  span.setAttribute(APP_ATTRIBUTE_NAMES.httpResponseStatusCode, response.status);
+
+  if (response.ok && response.stream) {
+    recordTeamsBotFilesDownloadRequest(attributes);
+    const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
+    return { stream: response.stream, sourceUrl: url, contentType };
+  }
+
+  // Classified before the request is counted, so the counter gets the error reason too. The request was sent, so it's counted even when the caller aborts while the error body is read.
+  let error: FileUrlExpiredError | FileAccessError | FileDownloadError;
+  try {
+    error = await downloadUrlError(url, response, Boolean(bearer), attributes, span, options);
+  } finally {
+    recordTeamsBotFilesDownloadRequest(attributes);
+  }
+  throw error;
+}
+
+/**
+ * The error for a `downloadUrl` request whose status isn't a success, with why recorded on `span` and in `attributes`, which the requests counter shares.
+ *
+ * On a `401` or `403`, the URL's expiry tells an expired URL from a refused request. With no token sent, the URL's own grant is all that authorized it, so it's expired unless the grant is still valid. With a token sent, it's expired only when the grant has passed. The expiry is read only after the refusal, because the bot's clock and SharePoint's can differ.
+ */
+async function downloadUrlError(
+  url: string,
+  response: TransportResponse,
+  tokenSent: boolean,
+  attributes: Attributes,
+  span: Span,
+  options?: OpenFileStreamOptions
+): Promise<FileUrlExpiredError | FileAccessError | FileDownloadError> {
+  // Only a small JSON body's error code is kept, never the body. Any other body, such as SharePoint's HTML 401, carries no code and is released unread.
+  let errorCode: string | undefined;
+  if (isJsonContentType(response.contentType)) {
+    const body = await response.readText();
+    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not a download error.
+    throwIfCancelled(options?.signal);
+    errorCode = extractServiceErrorCode(body);
+  } else {
+    response.discard();
+  }
+
+  if (errorCode) {
+    // On the span only, because the counter's attributes have to stay low-cardinality.
+    span.setAttribute(APP_ATTRIBUTE_NAMES.filesDownloadErrorCode, errorCode);
+  }
+
+  let error: FileUrlExpiredError | FileAccessError | FileDownloadError;
   if (response.status === 401 || response.status === 403) {
-    response.discard();
+    const expiry = downloadUrlExpiry(url);
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadUrlExpired] = APP_FILES_DOWNLOAD_URL_EXPIRED[expiry];
 
-    // Terminal. The URL carried its own credential and that credential has lapsed, and the SDK does not perform a fallback via app identity or user-delegated permissions on the developer's behalf. The file has to be sent again.
-    throw new FileUrlExpiredError(options?.priorFetchSucceeded ? 'reread' : 'firstFetch');
+    if (expiry === 'expired' || (!tokenSent && expiry === 'unknown')) {
+      // An expired URL is terminal. The SDK doesn't fall back to another identity on the developer's behalf, so the file has to be sent again.
+      error = new FileUrlExpiredError(options?.priorFetchSucceeded ? 'reread' : 'firstFetch');
+      attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = APP_FILES_DOWNLOAD_ERROR_REASON.expired;
+    } else {
+      // Not known to have expired, so the URL, issued to the bot's app, was refused for the app.
+      error = new FileAccessError(response.status, 'app', undefined, { errorCode, route: 'downloadUrl', urlExpiry: expiry });
+      attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = APP_FILES_DOWNLOAD_ERROR_REASON.refused;
+    }
+  } else {
+    const reason = downloadReasonOf(response.status, response.retryAfter);
+    error = new FileDownloadError(reason, response.status, { errorCode, retryAfter: response.retryAfter });
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = downloadReasonAttribute(reason);
   }
 
-  if (!response.ok || !response.stream) {
-    response.discard();
-    throw new Error(`failed to download file: ${response.status} ${response.statusText}`.trim());
+  span.setAttributes(attributes);
+  return error;
+}
+
+/** Why a download URL request whose status isn't a success failed, for any status other than a `401` or `403`. */
+function downloadReasonOf(status: number, retryAfter?: string): FileDownloadReason {
+  if (status === 404) {
+    return 'notFound';
   }
 
-  const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
-  return { stream: response.stream, sourceUrl: url, contentType };
+  // A 503 with Retry-After asks the caller to back off, as a 429 does. Without it, it's an outage.
+  if (status === 429 || (status === 503 && retryAfter)) {
+    return 'throttled';
+  }
+
+  return 'failed';
+}
+
+/** The `files.download.error_reason` value for a reason. Exhaustive, so a new reason fails the build here rather than going unrecorded. */
+function downloadReasonAttribute(reason: FileDownloadReason): string {
+  switch (reason) {
+    case 'notFound':
+      return APP_FILES_DOWNLOAD_ERROR_REASON.notFound;
+    case 'throttled':
+      return APP_FILES_DOWNLOAD_ERROR_REASON.throttled;
+    case 'failed':
+      return APP_FILES_DOWNLOAD_ERROR_REASON.failed;
+  }
 }
 
 /**
  * Fetch bytes by resolving the item through Graph's `/shares` endpoint.
  *
- * Unlike the pre-authorized path, which strips `Authorization`, this is an ordinary authenticated Graph call and fails without a bearer token.
+ * Unlike a personal file's pre-authorized `downloadUrl`, which is fetched without a token when none can be acquired, this is an ordinary authenticated Graph call and fails without a bearer token.
  */
 async function openGraphFileStream(
   target: FileFetchTarget,
@@ -443,11 +714,6 @@ async function openInlineImageStream(
 }
 
 /**
- * Issue the byte request.
- *
- * `bearer` is a parameter rather than downloader configuration because the two paths need opposite behaviour: the pre-authorized URL must send no `Authorization`, Graph requires one. Hoisting auth into shared setup breaks the first case, which is the dangerous direction: it leaks a bot token to third-party storage for every bot working today, whereas forgetting it on the Graph path fails immediately and only there.
- */
-/**
  * Resolve a Graph token without throwing.
  *
  * On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an untyped rejection.
@@ -463,6 +729,179 @@ async function tryResolveToken(options?: OpenFileStreamOptions): Promise<{ token
     const failure = (err as Error).message;
     options.log?.debug(`could not acquire a Graph token: ${failure}`);
     return { failure };
+  }
+}
+
+/**
+ * Why a download had no SharePoint token. `notSharePoint` means the download URL isn't on SharePoint or OneDrive, and `notTeams` means the turn isn't from Teams. Neither is a problem with the bot's credential, so both throw {@link FileError} rather than {@link FileSharePointTokenError}.
+ */
+type NoTokenReason = FileSharePointTokenReason | 'notSharePoint' | 'notTeams';
+
+const NOT_TEAMS_MESSAGE = 'cannot download file: the turn isn\'t from Teams, so the bot\'s SharePoint token wasn\'t sent, and only pre-authorized download URLs are fetched without one. No request was sent. On any other channel the sender controls the attachment, so the bot\'s token could be sent to any SharePoint file the bot can read.';
+
+const NOT_SHAREPOINT_MESSAGE = 'cannot download file: the download URL isn\'t on SharePoint or OneDrive, so the bot\'s SharePoint token wasn\'t sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments are always on SharePoint or OneDrive, so check where this attachment came from.';
+
+/** A SharePoint token, or why there's none and what failed. */
+type SharePointTokenResult =
+  | { token: string; noTokenReason?: undefined; failure?: undefined }
+  | { token?: undefined; noTokenReason: NoTokenReason; failure?: unknown };
+
+/**
+ * Resolve the bot's app-only SharePoint token for a personal file's `downloadUrl`.
+ *
+ * The token is scoped to the URL's origin and acquired in the attachment's tenant, or the conversation's when the attachment has none. When no token can be acquired, for example because the bot has no service principal in that tenant, this returns why, and the failure when there was one, so the caller can decide whether to send the request.
+ */
+async function tryResolveSharePointToken(
+  url: string,
+  target: FileFetchTarget,
+  options?: OpenFileStreamOptions
+): Promise<SharePointTokenResult> {
+  const credential = options?.sharePointCredential;
+
+  if (!credential) {
+    if (options?.teamsTurn === false) {
+      return { noTokenReason: 'notTeams' };
+    }
+    const agentic = options?.agenticTurn || options?.credential?.actor === 'agenticUser';
+    return { noTokenReason: agentic ? 'agenticIdentity' : 'noCredential' };
+  }
+
+  if (credential.kind === APP_AUTH_CREDENTIAL_KIND.none) {
+    return { noTokenReason: 'noCredential' };
+  }
+
+  const tenantId = target.tenantId || credential.conversationTenantId;
+
+  if (!tenantId) {
+    options?.log?.debug('no tenantId on the file attachment or the conversation, so no SharePoint token was requested');
+    return { noTokenReason: 'noTenant' };
+  }
+
+  if (!target.tenantId) {
+    options?.log?.debug(`no tenantId on the file attachment; using the conversation tenant '${tenantId}'`);
+  }
+
+  const scope = `${new URL(url).origin}/.default`;
+  const attributes: Attributes = {
+    [APP_ATTRIBUTE_NAMES.authFlow]: APP_AUTH_FLOW.appOnly,
+    [APP_ATTRIBUTE_NAMES.authCredentialUse]: APP_AUTH_CREDENTIAL_USE.sharePoint,
+    [APP_ATTRIBUTE_NAMES.authScope]: scope,
+    [APP_ATTRIBUTE_NAMES.authTenantSource]: target.tenantId ? APP_AUTH_TENANT_SOURCE.attachment : APP_AUTH_TENANT_SOURCE.conversation,
+  };
+  if (credential.kind) {
+    attributes[APP_ATTRIBUTE_NAMES.authCredentialKind] = credential.kind;
+  }
+
+  return getTeamsBotApplicationTracer().startActiveSpan(
+    APP_SPAN_NAMES.authOutbound,
+    { kind: SpanKind.CLIENT, attributes },
+    async (span): Promise<SharePointTokenResult> => {
+      try {
+        const token = await credential.token(scope, tenantId);
+
+        if (!token) {
+          span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.none);
+          options?.log?.debug('no SharePoint token was returned');
+          return { noTokenReason: 'credentialFailed' };
+        }
+
+        // The scope comes from the URL, and Entra also issues tokens for hosts that aren't SharePoint, such as Graph.
+        // Checking the token's audience rather than the host covers every SharePoint and OneDrive host, including ones
+        // this SDK doesn't know about.
+        const isSharePoint = isSharePointToken(token);
+        if (isSharePoint === undefined) {
+          span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.failed);
+          const unreadable = new Error('the SharePoint token couldn\'t be read, so it couldn\'t be checked before sending');
+          recordTeamsBotApplicationException(span, unreadable);
+          options?.log?.debug('the SharePoint token couldn\'t be read, so it isn\'t sent');
+          return { noTokenReason: 'credentialFailed', failure: unreadable };
+        }
+        if (!isSharePoint) {
+          span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.none);
+          options?.log?.debug('the download URL isn\'t on SharePoint or OneDrive, so the token acquired for it isn\'t sent');
+          return { noTokenReason: 'notSharePoint' };
+        }
+
+        span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.acquired);
+        options?.log?.debug(`sending an app-only SharePoint token for '${scope}'`);
+        return { token };
+      } catch (err) {
+        if (err instanceof ClientSecretSharePointTokenError) {
+          // Not a failure to get a token: the credential gave a client secret's token, and it warned once already.
+          span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.none);
+          options?.log?.debug('the SharePoint token was issued for a client secret, so it isn\'t sent');
+          return { noTokenReason: 'clientSecretToken' };
+        }
+
+        span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.failed);
+        const errorCode = entraErrorCodeOf(err);
+        if (errorCode) {
+          span.setAttribute(APP_ATTRIBUTE_NAMES.authErrorCode, errorCode);
+        }
+        recordTeamsBotApplicationException(span, err);
+        options?.log?.debug(`could not acquire a SharePoint token: ${(err as Error).message}`);
+        return { noTokenReason: 'credentialFailed', failure: err };
+      } finally {
+        span.end();
+      }
+    }
+  );
+}
+
+/**
+ * The `files.download.no_token_reason` value for a reason. Exhaustive, so a new reason fails the build here rather than going unrecorded.
+ */
+function noTokenReasonAttribute(reason: NoTokenReason): string {
+  switch (reason) {
+    case 'noCredential':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.noCredential;
+    case 'agenticIdentity':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.agenticIdentity;
+    case 'credentialFailed':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.credentialFailed;
+    case 'noTenant':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.noTenant;
+    case 'clientSecretToken':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.clientSecretToken;
+    case 'notSharePoint':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.notSharePoint;
+    case 'notTeams':
+      return APP_FILES_DOWNLOAD_NO_TOKEN_REASON.notTeams;
+  }
+}
+
+/**
+ * Whether a token was issued for SharePoint, read from its `aud` claim without verifying it, or `undefined` when the token can't be read.
+ *
+ * Entra sets the audience to SharePoint's app ID, alone or followed by `/` and the host, or to the URL that was requested. A URL counts only on a known SharePoint host, because Entra also sets URL audiences for other services, such as `https://graph.microsoft.com`. Not verified, because this only decides whether to send the token, and SharePoint verifies it.
+ */
+function isSharePointToken(token: string): boolean | undefined {
+  try {
+    const payload = token.split('.')[1];
+
+    if (!payload) {
+      return undefined;
+    }
+
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    const audience = claims !== null && typeof claims === 'object' && !Array.isArray(claims) ? claims.aud : undefined;
+
+    if (typeof audience !== 'string') {
+      return undefined;
+    }
+
+    return isSharePointScope(audience);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a download URL is pre-authorized, read from its query. Only this is recorded, never the URL. */
+function isPreAuthorizedUrl(url: string): boolean {
+  try {
+    return [...new URL(url).searchParams.keys()].some((key) => key.toLowerCase() === PRE_AUTHORIZED_PARAM);
+  } catch {
+    return false;
   }
 }
 
@@ -510,6 +949,11 @@ function carriesNoGraphPermissions(token: string): boolean {
   return !permissions.some((p) => /^(files|sites)\./i.test(p));
 }
 
+/**
+ * Issue the byte request.
+ *
+ * `bearer` is a parameter rather than downloader configuration because each path sends a different token: the personal `downloadUrl` gets only the bot's SharePoint token, or none, Graph gets the Graph token, and an inline image gets the Bot API token. Hoisting auth into shared setup would send one service's token to another, which is the dangerous direction: it leaks a bot token to storage for every bot working today, whereas forgetting it on one path fails immediately and only there.
+ */
 async function requestFile(
   url: string,
   options?: OpenFileStreamOptions,
@@ -531,6 +975,55 @@ async function requestFile(
   throw new Error('cannot download file: no HTTP client is available');
 }
 
+/** Settles as `promise` does, or throws {@link throwIfCancelled}'s cancel error as soon as the caller aborts, without waiting for `promise`. */
+function untilCancelled<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new CanceledError());
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/** Throws the HTTP client's own cancel error when the caller already aborted, so `axios.isCancel` recognizes it. */
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new CanceledError();
+  }
+}
+
+/**
+ * Hide the SharePoint token in an error the HTTP client threw for a request that carried it, so logging or serializing the error doesn't print the token. The error is otherwise left as the client threw it.
+ */
+function hideSentToken(err: unknown): void {
+  if (!err || typeof err !== 'object') {
+    return;
+  }
+
+  const headers = (err as { config?: { headers?: unknown } }).config?.headers;
+  if (headers && typeof headers === 'object') {
+    for (const name of Object.keys(headers)) {
+      if (name.toLowerCase() === 'authorization') {
+        delete (headers as Record<string, unknown>)[name];
+      }
+    }
+  }
+
+  // The client's request object holds the headers it sent. It stays readable, since callers check `err.request` to tell a request that got no response from one never sent, but logging the error skips it.
+  const request = Object.getOwnPropertyDescriptor(err, 'request');
+  if (request?.enumerable && request.configurable) {
+    Object.defineProperty(err, 'request', { ...request, enumerable: false });
+  }
+}
+
 async function requestViaHttpClient(
   url: string,
   client: HttpClient,
@@ -541,7 +1034,7 @@ async function requestViaHttpClient(
   const response = await client.get<Readable>(url, {
     responseType: 'stream',
     signal,
-    // No bearer means the pre-authorized path, whose URL carries its own credential and can be rejected if a bot token rides along. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
+    // Send only `bearer`, or nothing. The shared client's own token must not ride along to file storage. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
     token: () => bearer,
     headers: { Authorization: bearer ? `Bearer ${bearer}` : undefined },
     // We map 401/403 onto typed errors ourselves, so keep axios from throwing first.
@@ -566,40 +1059,35 @@ async function requestViaHttpClient(
   });
 
   const body: Readable | undefined = response.data;
+  if (bearer) {
+    // Aborting after the headers fails the body with the client's own error, which still carries the request's headers.
+    body?.on('error', hideSentToken);
+  }
   const contentTypeHeader = response.headers?.['content-type'];
+  const retryAfterHeader = response.headers?.['retry-after'];
 
   return {
     status: response.status,
     statusText: response.statusText ?? '',
     ok: response.status >= 200 && response.status < 300,
     contentType: typeof contentTypeHeader === 'string' ? contentTypeHeader : undefined,
+    retryAfter: typeof retryAfterHeader === 'string' && retryAfterHeader.trim() ? retryAfterHeader.trim() : undefined,
     // `packages/apps` is Node-only, so adapting Node's `Readable` to a web `ReadableStream` is safe here.
     stream: body ? (Readable.toWeb(body) as unknown as ReadableStream<Uint8Array>) : undefined,
     discard: () => body?.destroy(),
-    readText: async () => {
-      if (!body) {
-        return undefined;
-      }
-
-      try {
-        const text = await readBoundedUtf8(body);
-
-        body.destroy();
-        return truncate(text);
-      } catch {
-        body.destroy();
-        return undefined;
-      }
-    },
+    readText: async () => (body ? readErrorBodyWithin(body, () => body.destroy()) : undefined),
   };
 }
 
 function fromFetchResponse(response: Response): TransportResponse {
+  const retryAfter = response.headers.get('retry-after')?.trim();
+
   return {
     status: response.status,
     statusText: response.statusText,
     ok: response.ok,
     contentType: response.headers.get('content-type') ?? undefined,
+    retryAfter: retryAfter || undefined,
     stream: response.body ?? undefined,
     discard: () => {
       void response.body?.cancel().catch(() => { });
@@ -609,11 +1097,9 @@ function fromFetchResponse(response: Response): TransportResponse {
         return undefined;
       }
 
-      try {
-        return truncate(await readBoundedUtf8(streamChunks(response.body)));
-      } catch {
-        return undefined;
-      }
+      // Cancelled through the reader, because the stream itself is locked to it while it's read.
+      const reader = response.body.getReader();
+      return readErrorBodyWithin(streamChunks(reader), () => void reader.cancel().catch(() => { }));
     },
   };
 }

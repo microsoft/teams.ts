@@ -1,9 +1,9 @@
 import { ConversationType } from '@microsoft/teams.api';
 
 /**
- * Base class for the diagnosable failures on the inbound-file path: an expired URL, an unsupported scope, a missing Graph credential, a refused Graph read, and an inline image that was refused or could not be converted.
+ * Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, a download URL that isn't on SharePoint or OneDrive, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
  *
- * Lets a caller catch those with one `instanceof` check, so a new one can be added without callers changing. A transport or service failure the SDK cannot attribute, such as a Graph 5xx, is not one of these and surfaces as a plain `Error`.
+ * Lets a caller catch those with one `instanceof` check, so a new one can be added without callers changing. A transport or service failure, such as a Graph 5xx, is not one of these. A network failure surfaces as the HTTP client's own error. A personal file's download URL request that got another status that isn't a success throws {@link FileDownloadError}, which extends `Error` rather than this class. A read through Graph or an inline image's response with another status surfaces as a plain `Error`.
  */
 export class FileError extends Error {
   constructor(message: string) {
@@ -20,8 +20,8 @@ export type FileActor = 'app' | 'agenticUser';
 /**
  * Raised when an inbound file's short-lived download URL has expired and can no longer fetch bytes.
  *
- * A personal file's pre-authorized `tempauth` download URL is valid only briefly. A fetch after it lapses gets a `401`/`403` from the platform. A handler that downloads once (and does not keep the handle) should not hit this. `reason` distinguishes the two cases:
- * - `firstFetch`: the first fetch came after the URL lapsed, so no bytes were retrieved. There is no recovery: the URL carried its own credential, and the SDK does not fall back to Graph with an app identity. The file has to be sent again.
+ * A personal file's short-lived download URL is valid only briefly, and a fetch after it lapses gets a `401` or `403`. After a `401` or `403`, the SDK reads the URL's expiry. When no SharePoint token was sent, this is thrown unless the expiry is known not to have passed. When a token was sent, this is thrown only when the expiry has passed. Otherwise {@link FileAccessError} is thrown. A handler that downloads once (and does not keep the handle) should not hit this. A download that couldn't get a SharePoint token for a URL that needs one throws {@link FileSharePointTokenError} instead, without sending a request. `reason` distinguishes the two cases:
+ * - `firstFetch`: the first fetch was refused, so no bytes were retrieved. There is no recovery: the SDK does not retry with another identity or fall back to Graph with an app identity. The file has to be sent again.
  * - `reread`: edge case. An earlier download succeeded, then a later re-fetch through the same handle lapsed. Avoid it by calling `download()` once and reusing the returned `DownloadedFile` rather than re-reading the handle.
  */
 export class FileUrlExpiredError extends FileError {
@@ -42,9 +42,83 @@ export class FileUrlExpiredError extends FileError {
 }
 
 /**
+ * Why a file download had no SharePoint token. See {@link FileSharePointTokenError}.
+ * - `noCredential`: the bot has no credential for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads, so the bot needs a certificate, a federated identity credential or a managed identity.
+ * - `agenticIdentity`: the turn is from an agentic identity, which never uses the bot's SharePoint token, so only pre-authorized URLs can be read.
+ * - `credentialFailed`: the token request failed or returned no token. The failure, when there was one, is the error's `cause`. Common causes, though not the only ones: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.
+ * - `noTenant`: neither the file attachment nor the conversation has a tenant ID, so no token was requested.
+ * - `clientSecretToken`: the `token` function returned a token issued for a client secret, so it isn't sent. SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity, and file downloads use it instead of the `token` function.
+ */
+export type FileSharePointTokenReason = 'noCredential' | 'agenticIdentity' | 'credentialFailed' | 'noTenant' | 'clientSecretToken';
+
+/**
+ * Raised when a file download couldn't get a SharePoint token and its download URL isn't pre-authorized. No request is sent.
+ *
+ * Only pre-authorized download URLs are fetched without a token. Any other download URL needs one, so sending the file again won't help. Fix the cause in `reason` instead.
+ */
+export class FileSharePointTokenError extends FileError {
+  /** Lets callers branch without string-matching the message. See {@link FileSharePointTokenReason}. */
+  readonly reason: FileSharePointTokenReason;
+
+  /**
+   * @param reason why the download had no SharePoint token.
+   * @param cause the token request's failure, when there was one.
+   */
+  constructor(reason: FileSharePointTokenReason, cause?: unknown) {
+    super(sharePointTokenMessage(reason));
+    this.name = 'FileSharePointTokenError';
+    this.reason = reason;
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
+/**
+ * Why a sent download request failed. See {@link FileDownloadError}.
+ * - `notFound`: `404`. The file may have been deleted or moved.
+ * - `throttled`: `429`, or `503` with a `Retry-After` header. `retryAfter` holds the header's value when it was given.
+ * - `failed`: any other status that isn't a success.
+ */
+export type FileDownloadReason = 'notFound' | 'throttled' | 'failed';
+
+/** The optional details of a {@link FileDownloadError}. */
+export type FileDownloadErrorOptions = {
+  /** The service's error code, from a JSON error body's `error.code`. */
+  errorCode?: string;
+  /** The `Retry-After` header's value, either seconds or an HTTP date. */
+  retryAfter?: string;
+};
+
+/**
+ * Raised when a personal file's download URL request was sent and got a status that isn't a success, other than a `401` or `403`. A `401` or `403` throws {@link FileUrlExpiredError} for an expired download URL, or {@link FileAccessError}.
+ *
+ * A transport or service failure, so it extends `Error`, not {@link FileError}. Network failures aren't wrapped. They surface as the HTTP client's own error.
+ */
+export class FileDownloadError extends Error {
+  /** Lets callers branch without string-matching the message. See {@link FileDownloadReason}. */
+  readonly reason: FileDownloadReason;
+  /** The response's HTTP status. */
+  readonly status: number;
+  /** The service's error code, from a JSON error body's `error.code`, when it had one. */
+  readonly errorCode?: string;
+  /** The `Retry-After` header's value, either seconds or an HTTP date, when it was given. */
+  readonly retryAfter?: string;
+
+  constructor(reason: FileDownloadReason, status: number, options: FileDownloadErrorOptions = {}) {
+    super(downloadMessage(reason, status, options));
+    this.name = 'FileDownloadError';
+    this.reason = reason;
+    this.status = status;
+    this.errorCode = options.errorCode;
+    this.retryAfter = options.retryAfter;
+  }
+}
+
+/**
  * Raised when file bytes are requested for a conversation scope whose download path is not implemented.
  *
- * `personal` (1:1) files download through either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, and they download only through Graph at this time. `list()` would still surface a pre-authorized `downloadUrl`, but `download()`/`stream()` throws, as it does for any other scope.
+ * On a bot's turn, `personal` (1:1) files download from their `downloadUrl`. On an agentic user's turn, files download through Graph in `personal`, `groupChat` and `channel`. Everything else throws.
  */
 export class FileScopeNotSupportedError extends FileError {
   /** The conversation scope that is not yet fetchable. */
@@ -81,10 +155,24 @@ export class FileCredentialError extends FileError {
   }
 }
 
+/** The optional details of a {@link FileAccessError}. */
+export type FileAccessErrorOptions = {
+  /** The service's error code, from a JSON error body's `error.code`. */
+  errorCode?: string;
+  /**
+   * Where the request was refused. `graph`, the default, for a read through Graph. `downloadUrl` for a personal file's download URL that was refused rather than expired.
+   */
+  route?: 'graph' | 'downloadUrl';
+  /**
+   * For the `downloadUrl` route, what the URL's expiry said. `fresh`, the default, when it hasn't passed. `unknown` when it couldn't be read.
+   */
+  urlExpiry?: 'fresh' | 'unknown';
+};
+
 /**
  * Raised when the identity used was refused by the storage service.
  *
- * Distinct from {@link FileUrlExpiredError}, which means a pre-authorized URL lapsed and cannot be renewed. This means the Graph route was the one that failed, refused by the service after the request was made.
+ * Distinct from {@link FileUrlExpiredError}, which means a download URL lapsed and cannot be renewed. This means the request was refused by the service after it was made: a read through Graph, or a personal file's download URL that was refused rather than expired, read as the app. For the download URL, sending the file again likely won't help.
  */
 export class FileAccessError extends FileError {
   /** Lets callers branch without string-matching the message. `401` means the token itself was rejected; `403` means the identity lacks the grant, and the two have different remedies. */
@@ -97,14 +185,19 @@ export class FileAccessError extends FileError {
    * A `403` covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with `403`, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.
    */
   readonly details?: string;
+  /** The service's error code, from a JSON error body's `error.code`, when it was captured. */
+  readonly errorCode?: string;
 
-  constructor(status: number, actor?: FileActor, details?: string) {
-    const base = `cannot fetch file bytes through Graph: ${accessGuidance(status, actor)}`;
+  constructor(status: number, actor?: FileActor, details?: string, options: FileAccessErrorOptions = {}) {
+    const base = options.route === 'downloadUrl'
+      ? downloadUrlAccessMessage(status, actor, options.errorCode, options.urlExpiry)
+      : `cannot fetch file bytes through Graph: ${accessGuidance(status, actor)}`;
     super(details ? `${base} (service said: ${details})` : base);
     this.name = 'FileAccessError';
     this.status = status;
     this.actor = actor;
     this.details = details;
+    this.errorCode = options.errorCode;
   }
 }
 
@@ -212,4 +305,65 @@ function accessGuidance(status: number, actor?: FileActor): string {
   }
 
   return `the request for ${as} was refused with status ${status}`;
+}
+
+/**
+ * What a refusal of a download URL that wasn't read as expired means. Never the URL or the response body: telemetry records this message on the download span.
+ */
+function downloadUrlAccessMessage(status: number, actor?: FileActor, errorCode?: string, urlExpiry?: 'fresh' | 'unknown'): string {
+  const as = actor ? describeActor(actor) : 'the identity used';
+  const answer = errorCode ? `status ${status}, code ${errorCode}` : `status ${status}`;
+  const why = urlExpiry === 'unknown'
+    ? 'The download URL\'s expiry couldn\'t be read, so it isn\'t known to have expired. If the file wasn\'t sent recently, it may have to be sent again.'
+    : 'The download URL hasn\'t expired, so sending the file again likely won\'t help.';
+  return `cannot download file: SharePoint refused the request for ${as} (${answer}). ${why}`;
+}
+
+/**
+ * Says why a download had no SharePoint token and what to fix. Exhaustive for the same reason as {@link describeActor}.
+ *
+ * Never the URL, the tenant or a token: telemetry records this message on the download span.
+ */
+function sharePointTokenMessage(reason: FileSharePointTokenReason): string {
+  switch (reason) {
+    case 'noCredential':
+      return 'cannot download file: the bot has no credential for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn\'t support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.';
+    case 'agenticIdentity':
+      return 'cannot download file: this turn is from an agentic identity, which never sends the bot\'s SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent.';
+    case 'credentialFailed':
+      return 'cannot download file: the bot couldn\'t get a SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent. The error\'s `cause` has the reason. Common causes: the bot\'s app has no service principal in the file\'s tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn\'t match.';
+    case 'noTenant':
+      return 'cannot download file: neither the file attachment nor the conversation has a tenant ID, so the bot couldn\'t request a SharePoint token, and only pre-authorized download URLs are fetched without one. No request was sent.';
+    case 'clientSecretToken':
+      return 'cannot download file: the token function returned a SharePoint token issued for a client secret, which SharePoint doesn\'t support for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. Configure a certificate, a federated identity credential or a managed identity for the bot. File downloads then use it instead of the token function.';
+  }
+}
+
+/**
+ * Says what a failed download request means. Exhaustive for the same reason as {@link describeActor}.
+ *
+ * Never the URL or the response body: telemetry records this message on the download span.
+ */
+function downloadMessage(reason: FileDownloadReason, status: number, options: FileDownloadErrorOptions): string {
+  const { errorCode, retryAfter } = options;
+  const answer = errorCode ? `status ${status}, code ${errorCode}` : `status ${status}`;
+  const prefix = 'cannot download file';
+
+  switch (reason) {
+    case 'notFound':
+      return `${prefix}: the file wasn't found (${answer}). It may have been deleted or moved.`;
+    case 'throttled':
+      return `${prefix}: the request was throttled (${answer}). ${retryAfterGuidance(retryAfter)}`;
+    case 'failed':
+      return `${prefix}: the request failed (${answer}).`;
+  }
+}
+
+/** When to retry a throttled download, from its `Retry-After` value: seconds or an HTTP date. */
+function retryAfterGuidance(retryAfter?: string): string {
+  if (!retryAfter) {
+    return 'Retry later.';
+  }
+
+  return /^\d+$/.test(retryAfter) ? `Retry after ${retryAfter} seconds.` : `Retry after ${retryAfter}.`;
 }

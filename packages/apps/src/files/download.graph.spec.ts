@@ -1,11 +1,17 @@
 import { ConversationType } from '@microsoft/teams.api';
 
 import { openFileStream, type FileFetch, type GraphCredential } from './download';
-import { FileAccessError, FileCredentialError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
+import { FileAccessError, FileCredentialError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
 
 const CONTENT_URL = 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf';
-const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1';
+
+/** A JWT-shaped SharePoint token. Only its `aud` claim is read. */
+const SP_TOKEN = `e30.${Buffer.from(JSON.stringify({ aud: '00000003-0000-0ff1-ce00-000000000000' })).toString('base64url')}.sig`;
+/** A pre-authorized URL, because a bot turn with no SharePoint token sends only those. */
+const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth';
+/** A pre-authorized URL with a synthetic value that expired in 2001. */
+const EXPIRED_DOWNLOAD_URL = `https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=x.${Buffer.from(JSON.stringify({ exp: '1000000000' })).toString('base64url')}.x`;
 
 /** Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred. */
 function recordingFetch(responses: Array<{ status: number; body?: string }>) {
@@ -32,7 +38,7 @@ function target(over: Partial<{ scope: ConversationType; downloadUrl: string; co
 }
 
 describe('graphShare fetch path', () => {
-  it('resolves bytes through /shares when no downloadUrl is present', async () => {
+  it('resolves bytes through /shares on an agentic user\'s turn', async () => {
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     const opened = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
@@ -46,8 +52,8 @@ describe('graphShare fetch path', () => {
     // The value the SDK derives is a host root, and the version is appended here rather than by a Graph client, so a mismatch produces a 404 that reads like a missing item.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
     const sovereign: GraphCredential = {
-      actor: 'app',
-      token: async () => 'app-token',
+      actor: 'agenticUser',
+      token: async () => 'agent-token',
       baseUrlRoot: 'https://graph.microsoft.us',
     };
 
@@ -56,8 +62,8 @@ describe('graphShare fetch path', () => {
     expect(calls[0].url.startsWith('https://graph.microsoft.us/v1.0/shares/')).toBe(true);
   });
 
-  it('never sends Authorization on the pre-authorized path, even when a credential is available', async () => {
-    // This URL carries its own credential and points at third-party storage, so a bot token must not ride along.
+  it('never sends the Graph token to the download URL, even when a credential is available', async () => {
+    // This URL points at file storage, so the Graph token must not ride along.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
@@ -77,17 +83,10 @@ describe('graphShare fetch path', () => {
     expect(calls[0].authorization).toBe('Bearer agent-token');
   });
 
-  it('reports a credential failure before making any request when no credential exists', async () => {
-    const { fetch, calls } = recordingFetch([{ status: 200 }]);
-
-    await expect(openFileStream(target({ contentUrl: CONTENT_URL }), { fetch })).rejects.toThrow(FileCredentialError);
-    expect(calls).toHaveLength(0);
-  });
-
   it('reports a credential failure before making any request when the token resolves empty', async () => {
-    // The app has no consented Graph application permissions. Detectable without a round trip, so this surfaces as a named failure rather than an opaque Graph 401.
+    // The identity has no consented Graph permissions. Detectable without a round trip, so this surfaces as a named failure rather than an opaque Graph 401.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
-    const empty: GraphCredential = { actor: 'app', token: async () => undefined };
+    const empty: GraphCredential = { actor: 'agenticUser', token: async () => undefined };
 
     await expect(
       openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: empty })
@@ -118,7 +117,7 @@ describe('graphShare fetch path', () => {
   });
 
   it('reports a credential failure for a token carrying no roles and no scopes, before any request', async () => {
-    // Verified against real Graph 2026-08-26: an app-only token with an empty `roles` claim returns 401 generalException/spException, which is indistinguishable on the wire from a genuine denial but has a completely different fix. Reporting it as a refusal would send the developer to check file sharing when the real problem is that the app registration has no Graph permissions at all, so it is ruled out before the request instead.
+    // A token with no Graph permissions returns 401 generalException/spException, which is indistinguishable on the wire from a genuine denial but has a completely different fix. Reporting it as a refusal would send the developer to check file sharing when the real problem is that the identity has no Graph permissions at all, so it is ruled out before the request instead.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
     const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
     const payload = Buffer.from(JSON.stringify({ aud: 'https://graph.microsoft.com', roles: [] })).toString('base64url');
@@ -127,9 +126,9 @@ describe('graphShare fetch path', () => {
     await expect(
       openFileStream(target({ contentUrl: CONTENT_URL }), {
         fetch,
-        credential: { actor: 'app', token: async () => rolelessToken },
+        credential: { actor: 'agenticUser', token: async () => rolelessToken },
       })
-    ).rejects.toMatchObject({ name: 'FileCredentialError', actor: 'app' });
+    ).rejects.toMatchObject({ name: 'FileCredentialError', actor: 'agenticUser' });
 
     expect(calls).toHaveLength(0);
   });
@@ -175,7 +174,7 @@ describe('graphShare fetch path', () => {
 
     await openFileStream(target({ contentUrl: CONTENT_URL }), {
       fetch,
-      credential: { actor: 'app', token: async () => `${header}.${payload}.sig` },
+      credential: { actor: 'agenticUser', token: async () => `${header}.${payload}.sig` },
     });
 
     expect(calls).toHaveLength(1);
@@ -200,7 +199,7 @@ describe('graphShare fetch path', () => {
 
     await openFileStream(target({ contentUrl: CONTENT_URL }), {
       fetch,
-      credential: { actor: 'app', token: async () => 'not-a-jwt' },
+      credential: { actor: 'agenticUser', token: async () => 'not-a-jwt' },
     });
 
     expect(calls).toHaveLength(1);
@@ -263,7 +262,7 @@ describe('the Graph route outside personal scope', () => {
     }
   });
 
-  it('stays closed to an app credential, before any request', async () => {
+  it('stays closed on a bot turn, before any request', async () => {
     for (const scope of ['groupChat', 'channel']) {
       const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
@@ -275,25 +274,11 @@ describe('the Graph route outside personal scope', () => {
   });
 
   it('reports the scope, not a missing credential, when no credential exists', async () => {
-    // In `personal` the same file fails as a credential problem. Here no identity could open the route, so naming a credential would send the reader after the wrong fix.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await expect(
       openFileStream(target({ scope: 'groupChat', contentUrl: CONTENT_URL }), { fetch })
     ).rejects.toBeInstanceOf(FileScopeNotSupportedError);
-    expect(calls).toHaveLength(0);
-  });
-
-  it('keeps the scope error for a file carrying a downloadUrl, even for an Agentic User', async () => {
-    // Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated outside `personal`.
-    const { fetch, calls } = recordingFetch([{ status: 200 }]);
-
-    await expect(
-      openFileStream(target({ scope: 'groupChat', downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
-        fetch,
-        credential: agenticCredential,
-      })
-    ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope: 'groupChat' });
     expect(calls).toHaveLength(0);
   });
 
@@ -325,7 +310,7 @@ describe('an expired pre-authorized URL', () => {
       );
 
     await expect(
-      openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch, credential: appCredential })
+      openFileStream(target({ downloadUrl: EXPIRED_DOWNLOAD_URL }), { fetch, credential: appCredential })
     ).rejects.toThrow(FileUrlExpiredError);
 
     expect(cancelled).toBe(true);
@@ -335,7 +320,7 @@ describe('an expired pre-authorized URL', () => {
     const { fetch } = recordingFetch([{ status: 401 }]);
 
     await expect(
-      openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch, credential: appCredential })
+      openFileStream(target({ downloadUrl: EXPIRED_DOWNLOAD_URL }), { fetch, credential: appCredential })
     ).rejects.toThrow(FileUrlExpiredError);
   });
 
@@ -343,7 +328,7 @@ describe('an expired pre-authorized URL', () => {
     const { fetch } = recordingFetch([{ status: 401 }]);
 
     await expect(
-      openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch })
+      openFileStream(target({ downloadUrl: EXPIRED_DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch })
     ).rejects.toThrow(FileUrlExpiredError);
   });
 
@@ -353,7 +338,7 @@ describe('an expired pre-authorized URL', () => {
     const unconsented: GraphCredential = { actor: 'app', token: async () => undefined };
 
     await expect(
-      openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch, credential: unconsented })
+      openFileStream(target({ downloadUrl: EXPIRED_DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch, credential: unconsented })
     ).rejects.toThrow(FileUrlExpiredError);
 
     // And it must not have spent a request finding that out.
@@ -393,66 +378,156 @@ describe('an expired pre-authorized URL', () => {
     ).rejects.toMatchObject({ details: '<html><body>Access Denied</body></html>' });
   });
 
-  it('points each actor at the remedy that actually applies to it', async () => {
-    // An agent identity gets Graph scopes from its blueprint, so that arm links the agent permission model. The app arm deliberately has no doc link: no permission grant would change the outcome, so pointing at a permissions doc would advise a fix that does not work.
+  it('points an agentic user at the agent permission model', async () => {
+    // An agent identity gets Graph scopes from its blueprint, so the guidance links the agent permission model.
     const { fetch } = recordingFetch([{ status: 200 }]);
     const agentic: GraphCredential = { actor: 'agenticUser', token: async () => undefined };
-    const app: GraphCredential = { actor: 'app', token: async () => undefined };
 
     await expect(
       openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agentic })
     ).rejects.toThrow(/learn\.microsoft\.com\/entra\/agent-id/);
-
-    await expect(
-      openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: app })
-    ).rejects.toThrow(/not supported via the SDK/);
   });
 
 });
 
 /**
- * Guards an identity switch that cannot happen yet.
- *
- * The agentic credential is reached only through the "no downloadUrl" arm, and that arm fires for every agent solely
- * because the platform does not send agents a downloadUrl. If that changes, the bytes still arrive and nothing throws,
- * but they are fetched unauthenticated, so the only trace of the identity switch is in someone's audit log. These
- * tests are the only thing keeping the warning alive, since no real activity can reach the branch.
+ * An agentic user's turn reads through Graph via the file's `contentUrl`, and never requests the bot's SharePoint token.
  */
-describe('agentic turn carrying a pre-authorized URL', () => {
-  const logger = () => {
-    const warnings: string[] = [];
-    return {
-      warnings,
-      log: { warn: (m: string) => warnings.push(m), debug: () => {}, info: () => {}, error: () => {} } as any,
-    };
+describe('an agentic user\'s turn', () => {
+  const sharePointCredential = () => {
+    const token = jest.fn(async () => SP_TOKEN);
+    return { token, credential: { conversationTenantId: 'tenant-1', token } };
   };
 
-  it('warns that the bytes are not attributed to the agentic user', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+  it.each(['personal', 'groupChat', 'channel'] as ConversationType[])(
+    'reads a %s file through Graph as the agentic user, with no SharePoint token',
+    async (scope) => {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+      const sharePoint = sharePointCredential();
 
-    await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
-      fetch,
-      credential: agenticCredential,
-      log,
-    });
+      const opened = await openFileStream(target({ scope, downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: agenticCredential,
+        sharePointCredential: sharePoint.credential,
+      });
 
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain('not attributed to the agentic user');
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
+      expect(calls[0].authorization).toContain('agent-token');
+      expect(sharePoint.token).not.toHaveBeenCalled();
+      expect(opened.sourceUrl).not.toBe(DOWNLOAD_URL);
+    }
+  );
+
+  it.each([
+    ['personal', undefined],
+    ['personal', DOWNLOAD_URL],
+    ['groupChat', undefined],
+    ['groupChat', DOWNLOAD_URL],
+    ['channel', undefined],
+    ['channel', DOWNLOAD_URL],
+  ] as [ConversationType, string | undefined][])(
+    'refuses a %s file with no contentUrl before any request (download URL: %s)',
+    async (scope, downloadUrl) => {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+      const sharePoint = sharePointCredential();
+
+      const error = await openFileStream(target({ scope, ...(downloadUrl ? { downloadUrl } : {}) }), {
+        fetch,
+        credential: agenticCredential,
+        sharePointCredential: sharePoint.credential,
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(FileError);
+      expect((error as Error).message).toBe('cannot download file: no content URL is available');
+      expect(calls).toHaveLength(0);
+      expect(sharePoint.token).not.toHaveBeenCalled();
+    }
+  );
+
+  it('stays closed in a scope it does not recognize', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await expect(
+      openFileStream(target({ scope: 'meeting', downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: agenticCredential,
+      })
+    ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope: 'meeting' });
+    expect(calls).toHaveLength(0);
   });
+});
 
-  it('stays silent for the app credential, which is the ordinary traditional-bot path', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+describe('a bot turn', () => {
+  it('reads a personal file from the downloadUrl with the SharePoint token, not through Graph', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const token = jest.fn(async () => SP_TOKEN);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
       fetch,
       credential: appCredential,
-      log,
+      sharePointCredential: { conversationTenantId: 'tenant-1', token },
     });
 
-    expect(warnings).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].authorization).toBe(`Bearer ${SP_TOKEN}`);
+    expect(token).toHaveBeenCalledTimes(1);
   });
+
+  it('reads a pre-authorized downloadUrl without a token when there is no SharePoint credential, never through Graph', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    const opened = await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+      fetch,
+      credential: appCredential,
+    });
+
+    expect(calls).toEqual([{ url: DOWNLOAD_URL, authorization: undefined }]);
+    expect(opened.sourceUrl).toBe(DOWNLOAD_URL);
+  });
+
+  // No credential is the turn of an agentic identity that isn't an agentic user, which reads like a bot.
+  it.each([
+    ['an app credential', appCredential],
+    ['no credential', undefined],
+  ] as [string, GraphCredential | undefined][])(
+    'refuses a personal file with only a contentUrl before any request, with %s',
+    async (_, credential) => {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+      const token = jest.fn(async () => SP_TOKEN);
+
+      const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+        fetch,
+        credential,
+        sharePointCredential: { conversationTenantId: 'tenant-1', token },
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(FileError);
+      expect((error as Error).message).toBe('cannot download personal file: no download URL is available');
+      expect(calls).toHaveLength(0);
+      expect(token).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps the scope error in group chat and channel, before any request', async () => {
+    for (const scope of ['groupChat', 'channel'] as ConversationType[]) {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      await expect(
+        openFileStream(target({ scope, downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+          fetch,
+          credential: appCredential,
+        })
+      ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope });
+      expect(calls).toHaveLength(0);
+    }
+  });
+});
+
+describe('a Graph error body', () => {
   it('stops reading an oversized error body instead of buffering it whole', async () => {
     // The limit bounds what is retained, so trimming after the read would still let the whole body be buffered first.
     // A stream is used rather than a string so what the reader consumed is observable: `Response.text()` would drain

@@ -8,7 +8,9 @@ import {
 } from '@microsoft/teams.api';
 import { Client as HttpClient, ILogger } from '@microsoft/teams.common';
 
-import { BotApiCredential, GraphCredential, isGraphRouteOpen, isUnderServiceUrl } from './download';
+import { hasAgenticId, isTeamsTurn } from '../files-credential';
+
+import { BotApiCredential, GraphCredential, isAgenticUserScopeSupported, isUnderServiceUrl, SharePointCredential } from './download';
 import { IncomingFile } from './incoming-file';
 import {
   formatFromContentType,
@@ -32,13 +34,14 @@ function asFileDownloadInfo(content: unknown): FileDownloadInfo | undefined {
     return undefined;
   }
 
-  const { downloadUrl, uniqueId, fileType } = content as Record<string, unknown>;
+  const { downloadUrl, uniqueId, fileType, tenantId } = content as Record<string, unknown>;
 
-  // Narrowed per field. `uniqueId` and `fileType` are metadata, so rejecting the whole object over one of them would drop a usable `downloadUrl` and route a traditional bot's file through Graph, which then fails reporting a consent problem that was never the cause.
+  // Narrowed per field. `uniqueId` and `fileType` are metadata, so rejecting the whole object over one of them would drop a usable `downloadUrl`.
   return {
     downloadUrl: isOptionalString(downloadUrl) ? downloadUrl : undefined,
     uniqueId: isOptionalString(uniqueId) ? uniqueId : undefined,
     fileType: isOptionalString(fileType) ? fileType : undefined,
+    tenantId: isOptionalString(tenantId) ? tenantId : undefined,
   };
 }
 
@@ -53,10 +56,12 @@ export class FilesAccessor implements IFilesAccessor {
     private readonly log: ILogger,
     /** The app's HTTP client, threaded into every {@link IncomingFile} so downloads go through the SDK's outbound pipeline rather than a bare `fetch`. */
     private readonly httpClient?: HttpClient,
-    /** Graph credential for the current actor, resolved at fetch time. Absent when the app has no Graph route, in which case an expired URL cannot be recovered. */
+    /** Identity used to read files through Graph, resolved at fetch time. On an agentic user's turn files are always read this way. */
     private readonly credential?: GraphCredential,
     /** Bot API credential for reading inline images, resolved at fetch time. */
-    private readonly botApiCredential?: BotApiCredential
+    private readonly botApiCredential?: BotApiCredential,
+    /** SharePoint credential for a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic turn. */
+    private readonly sharePointCredential?: SharePointCredential
   ) {}
 
   async list(options?: IFileListOptions): Promise<IIncomingFile[]> {
@@ -201,17 +206,16 @@ export class FilesAccessor implements IFilesAccessor {
     // Narrowed for the same reason `content` is shape-checked above: the wire is untrusted, and a truthy non-string here would pass the locator test and then throw inside the sharing-url encoder rather than being skipped.
     const contentUrl = typeof attachment.contentUrl === 'string' ? attachment.contentUrl : undefined;
     const name = attachment.name;
+    const actor = this.credential?.actor;
 
-    // The Agentic User shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment rather than an agentic one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
-    const declaresDownloadUrl =
-      typeof attachment.content === 'object' && attachment.content !== null && 'downloadUrl' in attachment.content;
-    const isAgenticShape = content !== undefined && !declaresDownloadUrl;
-
-    // `downloadUrl` is fetched directly. A `contentUrl` without one is the agentic user case and resolves through Graph, only where `isGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `download()` on scope. The `downloadUrl` branch keeps its existing scope behaviour.
+    // On an agentic user's turn a file is read through Graph via its `contentUrl`, so it is listed only where `isAgenticUserScopeSupported` allows: the dispatcher applies the same check, so a listed handle cannot then fail at `download()` on scope. Content that failed to parse is skipped: it is a broken attachment, and resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+    //
+    // On any other turn a file is read from its `downloadUrl`, so it is listed only when it has one.
     const hasLocator = Boolean(downloadUrl || contentUrl);
     const canFetch =
-      Boolean(downloadUrl) ||
-      (isGraphRouteOpen(scope, this.credential?.actor) && isAgenticShape && Boolean(contentUrl));
+      actor === 'agenticUser'
+        ? content !== undefined && Boolean(contentUrl) && isAgenticUserScopeSupported(scope)
+        : Boolean(downloadUrl);
 
     if (!canFetch || !name) {
       // Split by cause: a malformed attachment is a real defect, while an out-of-scope file is expected noise.
@@ -219,6 +223,10 @@ export class FilesAccessor implements IFilesAccessor {
         this.log.warn(
           `skipping file.download.info attachment at index ${index}; missing ${!name ? 'name' : 'a download or content URL'}`
         );
+      } else if (actor === 'agenticUser' && !contentUrl) {
+        this.log.debug(`skipping file.download.info attachment at index ${index}; it has no content URL`);
+      } else if (actor !== 'agenticUser' && !downloadUrl) {
+        this.log.debug(`skipping file.download.info attachment at index ${index}; it has no download URL`);
       } else {
         this.log.debug(
           `skipping file.download.info attachment at index ${index}; '${scope}' scope files are not fetchable yet`
@@ -238,12 +246,16 @@ export class FilesAccessor implements IFilesAccessor {
       scope,
       source: 'botActivity',
       attachmentStyle: 'file',
-      // Browsable link to the file in OneDrive/SharePoint. Not directly fetchable like `downloadUrl`, but it is the locator a Graph `/shares` resolution keys off.
+      // Browsable link to the file in OneDrive/SharePoint. Not directly fetchable like `downloadUrl`; on an agentic user's turn it is the locator a Graph `/shares` resolution keys off.
       contentUrl,
       raw: attachment,
       downloadUrl,
+      tenantId: content?.tenantId,
       httpClient: this.httpClient,
       credential: this.credential,
+      sharePointCredential: this.sharePointCredential,
+      agenticTurn: hasAgenticId(this.activity.recipient),
+      teamsTurn: isTeamsTurn(this.activity.channelId),
       log: this.log,
     });
   }
