@@ -2,7 +2,7 @@ import { AgenticIdentity, IToken } from '@microsoft/teams.api';
 import { Token } from '@microsoft/teams.common';
 
 import { APP_AUTH_CREDENTIAL_KIND, AppAuthCredentialKind } from './diagnostics/constants';
-import { BotApiCredential, GraphCredential, SharePointCredential } from './files/download';
+import { BotApiCredential, GraphCredential, SharePointCredential, UnexpectedActivityError } from './files/download';
 import { FileActor } from './files/errors';
 
 /**
@@ -74,7 +74,7 @@ export function selectFilesCredential(options: {
     // Not `undefined`: with no credential the files code treats the turn as the bot's. A credential with no token keeps the read as the agentic user, where it fails before any request.
     if (missing.length > 0) {
       return as('agenticUser', async () => {
-        throw new Error(`the activity is an agentic user's turn but its recipient has no ${missing.join(' or ')}, so no token was requested`);
+        throw new UnexpectedActivityError(`agentic user recipient has no ${missing.join(' or ')}`);
       });
     }
 

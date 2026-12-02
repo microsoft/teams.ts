@@ -265,6 +265,17 @@ export class ClientSecretSharePointTokenError extends Error {
 }
 
 /**
+ * @internal
+ * Thrown by {@link GraphCredential.token} when the activity isn't one Teams sends, so no token was requested. The message says how. Reading a file then raises a {@link FileCredentialError} that says so, instead of the guidance for missing permissions.
+ */
+export class UnexpectedActivityError extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = 'UnexpectedActivityError';
+  }
+}
+
+/**
  * Whether `url` is under `serviceUrl`: both https, the same origin, and a path starting with the service URL's path, compared case-sensitively.
  *
  * Both are parsed first, so dot segments are resolved before the comparison and cannot climb out of the service URL's path.
@@ -615,7 +626,15 @@ async function openGraphFileStream(
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
   const actor = options?.credential?.actor;
-  const { token, failure } = await tryResolveToken(options);
+  const { token, failure, unexpectedActivity } = await tryResolveToken(options);
+
+  if (unexpectedActivity) {
+    const error = new FileCredentialError(actor, failure);
+    error.message = `cannot fetch file bytes through Graph: unexpected activity: ${failure}`;
+    // The stack's first line was written with the old message.
+    Error.captureStackTrace?.(error, openGraphFileStream);
+    throw error;
+  }
 
   // Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
   if (!token || carriesNoGraphPermissions(token)) {
@@ -711,7 +730,9 @@ async function openInlineImageStream(
  *
  * On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an untyped rejection.
  */
-async function tryResolveToken(options?: OpenFileStreamOptions): Promise<{ token?: string; failure?: string }> {
+async function tryResolveToken(
+  options?: OpenFileStreamOptions
+): Promise<{ token?: string; failure?: string; unexpectedActivity?: boolean }> {
   if (!options?.credential) {
     return {};
   }
@@ -721,7 +742,7 @@ async function tryResolveToken(options?: OpenFileStreamOptions): Promise<{ token
   } catch (err) {
     const failure = (err as Error).message;
     options.log?.debug(`could not acquire a Graph token: ${failure}`);
-    return { failure };
+    return { failure, unexpectedActivity: err instanceof UnexpectedActivityError };
   }
 }
 
@@ -806,7 +827,7 @@ async function tryResolveSharePointToken(
         if (!token) {
           span.setAttribute(APP_ATTRIBUTE_NAMES.authTokenResult, APP_AUTH_TOKEN_RESULT.none);
           options?.log?.debug('no SharePoint token was returned');
-          return { noTokenReason: 'credentialFailed' };
+          return { noTokenReason: 'credentialFailed', failure: new Error('the token request returned no token') };
         }
 
         // The scope comes from the URL, and Entra also issues tokens for hosts that aren't SharePoint, such as Graph.

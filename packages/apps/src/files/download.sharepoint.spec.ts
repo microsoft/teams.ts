@@ -422,7 +422,7 @@ describe('personal download URL with a SharePoint credential', () => {
         'credentialFailed',
         'cannot download file: couldn\'t get a SharePoint token; see cause',
         'credential_failed',
-        undefined,
+        new Error('the token request returned no token'),
       ],
       [
         'the token function\'s token was issued for a client secret',
@@ -477,7 +477,7 @@ describe('personal download URL with a SharePoint credential', () => {
       expect(error).toBeInstanceOf(FileSharePointTokenError);
       expect(error).toMatchObject({ name: 'FileSharePointTokenError', reason, message });
       expect((error as Error).stack).toContain(message);
-      expect((error as FileSharePointTokenError).cause).toBe(cause);
+      expect((error as FileSharePointTokenError).cause).toEqual(cause);
       expect(calls).toEqual([]);
       expect(spans[0].span.setAttributes).toHaveBeenCalledWith(
         expect.objectContaining({

@@ -1,5 +1,6 @@
 import { AgenticIdentity, IToken } from '@microsoft/teams.api';
 
+import { UnexpectedActivityError } from './files/download';
 import { isAgenticUserTurn, selectFilesCredential, selectInlineImageCredential, selectSharePointCredential } from './files-credential';
 
 /** Minimal stand-in for a token; only `toString()` is consumed by the credential. */
@@ -77,9 +78,8 @@ describe('selectFilesCredential', () => {
     });
 
     expect(credential?.actor).toBe('agenticUser');
-    await expect(credential!.token()).rejects.toThrow(
-      `the activity is an agentic user's turn but its recipient has ${missing}, so no token was requested`
-    );
+    await expect(credential!.token()).rejects.toBeInstanceOf(UnexpectedActivityError);
+    await expect(credential!.token()).rejects.toThrow(new UnexpectedActivityError(`agentic user recipient has ${missing}`));
     expect(getAgenticGraphToken).not.toHaveBeenCalled();
   });
 

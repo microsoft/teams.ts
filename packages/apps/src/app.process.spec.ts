@@ -1107,8 +1107,11 @@ describe('App', () => {
       await app.process({ token, body });
 
       await expect(read).rejects.toBeInstanceOf(FileCredentialError);
-      await expect(read).rejects.toMatchObject({ actor: 'agenticUser' });
-      await expect(read).rejects.toThrow('its recipient has no agentic app ID, so no token was requested');
+      await expect(read).rejects.toMatchObject({
+        actor: 'agenticUser',
+        message:
+          'cannot fetch file bytes through Graph: unexpected activity: agentic user recipient has no agentic app ID',
+      });
       expect(getAppGraphToken).not.toHaveBeenCalled();
       expect(getAgenticGraphToken).not.toHaveBeenCalled();
       expect(get).not.toHaveBeenCalled();

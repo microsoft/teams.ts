@@ -44,7 +44,7 @@ export class FileUrlExpiredError extends FileError {
 /**
  * Why a file download had no SharePoint token. See {@link FileSharePointTokenError}.
  * - `noCredential`: the bot has no credential for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads, so the bot needs a certificate, a federated identity credential or a managed identity.
- * - `credentialFailed`: the token request failed or returned no token. The failure, when there was one, is the error's `cause`. Common causes, though not the only ones: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.
+ * - `credentialFailed`: the token request failed or returned no token. The failure is the error's `cause`. Common causes, though not the only ones: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.
  * - `clientSecretToken`: the `token` function returned a token issued for a client secret, so it isn't sent. SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity, and file downloads use it instead of the `token` function.
  * - `unexpectedActivity`: the activity isn't one Teams sends, so no token was requested. For example, it isn't from Teams, its download URL isn't on SharePoint or OneDrive, it has no tenant ID, or its agentic recipient has no agentic app ID. The message says which.
  */
