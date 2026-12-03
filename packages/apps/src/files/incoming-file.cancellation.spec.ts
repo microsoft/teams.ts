@@ -7,7 +7,8 @@ import { ConversationType } from '@microsoft/teams.api';
 import { type FileFetch } from './download';
 import { IncomingFile } from './incoming-file';
 
-const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1';
+/** A pre-authorized URL, because a download with no SharePoint token sends only those. */
+const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth';
 
 /** A fetch that resolves only when its signal aborts, standing in for a request that never answers. */
 const hangingFetch: FileFetch = (_url, init) =>

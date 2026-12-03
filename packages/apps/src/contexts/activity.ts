@@ -18,7 +18,7 @@ import {
 import { EventEmitter, Client as HttpClient, ILogger, IStorage } from '@microsoft/teams.common';
 
 import { ApiClient, GraphClient } from '../api';
-import { BotApiCredential, GraphCredential } from '../files/download';
+import { BotApiCredential, GraphCredential, SharePointCredential } from '../files/download';
 import { FilesAccessor } from '../files/files-accessor';
 import { IFilesAccessor } from '../files/types';
 import { OAuthSignInOptions, startOAuthSignIn } from '../oauth';
@@ -45,6 +45,14 @@ export interface IActivityContextConstructorArgs {
    * Constructor-only for the same reason as {@link filesCredential}.
    */
   filesBotApiCredential?: BotApiCredential;
+
+  /**
+   * SharePoint credential used by the file path to read a personal file's `downloadUrl`, resolved at fetch time. Absent on an agentic user's turn, and when the recipient has an agentic ID but no agentic app ID.
+   *
+   * Constructor-only for the same reason as {@link filesCredential}.
+   * @internal
+   */
+  filesSharePointCredential?: SharePointCredential;
 
   /**
    * activity sender for sending activities and creating streams
@@ -425,6 +433,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
       replyMode,
       filesCredential,
       filesBotApiCredential,
+      filesSharePointCredential,
       ...rest
     } = value;
 
@@ -485,7 +494,8 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
       this.log.child('files'),
       value.client,
       filesCredential,
-      filesBotApiCredential
+      filesBotApiCredential,
+      filesSharePointCredential
     );
     this._plan = undefined;
   }

@@ -125,7 +125,7 @@ export function prepareAnalysis(
         {
           type: 'image_url',
           image_url: {
-            // FILE RECEIVE: the downloaded bytes are sent inline instead of handing the model the pre-authorized `tempauth` download URL, which is a short-lived credential.
+            // FILE RECEIVE: the downloaded bytes are sent inline instead of handing the model the file's download URL, which can carry a short-lived credential.
             url: toDataUri(file.bytes, baseContentType(file.contentType)),
             detail: 'auto',
           },
