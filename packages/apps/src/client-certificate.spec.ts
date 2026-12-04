@@ -478,8 +478,10 @@ describe('loadClientCertificate', () => {
   describe('from a path', () => {
     it('fails when the file doesn\'t exist', () => {
       const path = join(dir, 'missing.pfx');
+      const error = errorOf(() => loadClientCertificate({ clientCertificatePath: path }));
 
-      expect(() => loadClientCertificate({ clientCertificatePath: path })).toThrow(new Error(`the file ${path} doesn't exist`));
+      expect(error.message).toBe(`the file ${path} doesn't exist`);
+      expect(error.cause).toMatchObject({ name: 'Error', code: 'ENOENT', path });
     });
 
     it('lets any other read error through', () => {
