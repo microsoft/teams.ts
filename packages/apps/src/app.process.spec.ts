@@ -3,7 +3,7 @@ import type { Baggage, Context, ContextManager, Span, Tracer } from '@openteleme
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 
 import { ActivityParams, AgenticIdentity, ConversationClient, IMessageActivity, InvokeResponse, ISignInFailureInvokeActivity, ITaskFetchInvokeActivity, IToken, MessageActivity, SentActivity, TaskModuleResponse, TokenStatus } from '@microsoft/teams.api';
-import { IStorage } from '@microsoft/teams.common';
+import { Client as HttpClient, IStorage } from '@microsoft/teams.common';
 
 import { ActivitySender } from './activity-sender';
 import { App } from './app';
@@ -21,6 +21,7 @@ import {
 } from './diagnostics/helpers';
 import { IActivityResponseEvent, IActivitySentEvent, IErrorEvent } from './events';
 import { IActivityEvent } from './events/activity';
+import { FileCredentialError } from './files/errors';
 import { Plan } from './plan';
 import { TurnStateContainer } from './state';
 import { createTestApp } from './test-utils';
@@ -992,7 +993,131 @@ describe('App', () => {
       expect(seen[0]).toMatchObject({ agenticAppId: 'agent-app', agenticUserId: 'agentic-user' });
     });
 
-    it('gives ctx.files an app credential when the inbound activity has no agentic user', async () => {
+    it.each([
+      ['an agentic app instance with no user', { agenticAppId: 'agent-app' }],
+      ['a blueprint alone', {}],
+    ])('gives ctx.files no Graph credential when the recipient is %s, since it is not an agentic user', async (_, ids) => {
+      // Without an agentic user ID or the agenticUser role, the recipient isn't an agentic user. It has no Graph token of its own, and the app's token would read as a different identity, so it gets neither.
+      const incomingActivity: IMessageActivity = new MessageActivity('hello')
+        .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
+        .withRecipient({
+          id: 'bot-1',
+          name: 'Test Bot',
+          role: 'bot',
+          agenticAppBlueprintId: 'blueprint-id',
+          tenantId: 'tenant-id',
+          ...ids,
+        })
+        .withConversation({ id: 'conv-123', conversationType: 'personal' })
+        .withChannelId('msteams')
+        .withServiceUrl('https://service.url/')
+        .toInterface();
+
+      let files: any;
+      app.on('message', (ctx) => {
+        files = ctx.files;
+      });
+
+      await app.process({ token, body: incomingActivity });
+
+      expect(files).toBeDefined();
+      expect(files.credential).toBeUndefined();
+    });
+
+    /** A 1:1 message to an agentic user, shaped as Teams sends it. */
+    function agenticUserMessage(): IMessageActivity {
+      return new MessageActivity('hello')
+        .withFrom({ id: 'user-1', name: 'Test User', role: 'user', aadObjectId: 'user-aad-1' })
+        .withRecipient({
+          id: '28:agentic-user',
+          name: 'Test Agent',
+          role: 'agenticUser',
+          agenticUserId: 'agentic-user',
+          agenticAppId: 'agent-app',
+          agenticAppBlueprintId: 'blueprint-id',
+          tenantId: 'tenant-id',
+        })
+        .withConversation({ id: 'a:conv-123', conversationType: 'personal', tenantId: 'tenant-id' })
+        .withChannelId('msteams')
+        .withServiceUrl('https://smba.trafficmanager.net/amer/')
+        .addAttachments({
+          contentType: 'application/vnd.microsoft.teams.file.download.info',
+          contentUrl: 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf',
+          name: 'report.pdf',
+          content: {
+            downloadUrl: 'https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1',
+            uniqueId: 'odsp-unique-id',
+            fileType: 'pdf',
+          },
+        })
+        .toInterface();
+    }
+
+    it('gives ctx.files an agentic credential on an agentic user\'s 1:1 message', async () => {
+      const getAgenticGraphToken = jest.spyOn(app as any, 'getAgenticGraphToken').mockResolvedValue('agent-token');
+
+      let credential: any;
+      app.on('message', ({ files }) => {
+        credential = (files as any).credential;
+      });
+
+      await app.process({ token, body: agenticUserMessage() });
+
+      expect(credential.actor).toBe('agenticUser');
+      expect(await credential.token()).toBe('agent-token');
+      expect(getAgenticGraphToken).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads as the agentic user on an agentic user\'s turn whose recipient has no blueprint ID', async () => {
+      const body = agenticUserMessage();
+      delete (body.recipient as any).agenticAppBlueprintId;
+      const getAgenticGraphToken = jest.spyOn(app as any, 'getAgenticGraphToken').mockResolvedValue('agent-token');
+
+      let credential: any;
+      app.on('message', ({ files }) => {
+        credential = (files as any).credential;
+      });
+
+      await app.process({ token, body });
+
+      expect(credential.actor).toBe('agenticUser');
+      expect(await credential.token()).toBe('agent-token');
+      expect(getAgenticGraphToken).toHaveBeenCalledWith(
+        { agenticAppBlueprintId: '', agenticAppId: 'agent-app', agenticUserId: 'agentic-user', tenantId: 'tenant-id' },
+        'tenant-id'
+      );
+    });
+
+    it('fails a file read closed on an agentic user\'s turn whose recipient has no agentic app ID', async () => {
+      // Read as a bot's turn, it would read the file from its download URL rather than as the agentic user.
+      const body = agenticUserMessage();
+      delete (body.recipient as any).agenticAppId;
+
+      const getAppGraphToken = jest.spyOn(app as any, 'getAppGraphToken');
+      const getAgenticGraphToken = jest.spyOn(app as any, 'getAgenticGraphToken');
+      const get = jest.spyOn(HttpClient.prototype, 'get');
+
+      let read: Promise<unknown> | undefined;
+      app.on('message', async ({ files }) => {
+        const file = await files.first();
+        read = file!.download();
+        await read.catch(() => undefined);
+      });
+
+      await app.process({ token, body });
+
+      await expect(read).rejects.toBeInstanceOf(FileCredentialError);
+      await expect(read).rejects.toMatchObject({
+        actor: 'agenticUser',
+        message:
+          'cannot fetch file bytes through Graph: unexpected activity: agentic user recipient has no agentic app ID',
+      });
+      expect(getAppGraphToken).not.toHaveBeenCalled();
+      expect(getAgenticGraphToken).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it('gives ctx.files no Graph credential when the inbound activity has no agentic user', async () => {
       const incomingActivity: IMessageActivity = new MessageActivity('hello')
         .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
         .withRecipient({ id: 'bot-1', name: 'Test Bot', role: 'bot' })
@@ -1001,15 +1126,95 @@ describe('App', () => {
         .withServiceUrl('https://service.url/')
         .toInterface();
 
-      let credential: any;
+      let credential: any = 'unset';
+      const getAppGraphToken = jest.spyOn(app as any, 'getAppGraphToken');
       app.on('message', ({ files }) => {
         credential = (files as any).credential;
       });
 
       await app.process({ token, body: incomingActivity });
 
-      expect(credential).toBeDefined();
-      expect(credential.actor).toBe('app');
+      expect(credential).toBeUndefined();
+      expect(getAppGraphToken).not.toHaveBeenCalled();
+    });
+
+    it('gives ctx.files a SharePoint credential on a bot turn, wired to the SharePoint token and the conversation tenant', async () => {
+      const incomingActivity: IMessageActivity = new MessageActivity('hello')
+        .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
+        .withRecipient({ id: 'bot-1', name: 'Test Bot', role: 'bot' })
+        .withConversation({ id: 'conv-123', conversationType: 'personal', tenantId: 'conversation-tenant' })
+        .withChannelId('msteams')
+        .withServiceUrl('https://service.url/')
+        .toInterface();
+      const getSharePointToken = jest
+        .spyOn((app as any).tokenManager, 'getSharePointToken')
+        .mockResolvedValue({ toString: () => 'sp-token' } as unknown as IToken);
+      const getAppToken = jest.spyOn(app.tokenProvider, 'getAppToken');
+
+      let credential: any;
+      app.on('message', ({ files }) => {
+        credential = (files as any).sharePointCredential;
+      });
+
+      await app.process({ token, body: incomingActivity });
+
+      expect(credential.conversationTenantId).toBe('conversation-tenant');
+      expect(await credential.token('https://contoso.sharepoint.com/.default', 'file-tenant')).toBe('sp-token');
+      expect(getSharePointToken).toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', 'file-tenant');
+      expect(getAppToken).not.toHaveBeenCalledWith('https://contoso.sharepoint.com/.default', expect.anything());
+    });
+
+    it('gives ctx.files no SharePoint credential on an agentic user\'s turn', async () => {
+      const incomingActivity: IMessageActivity = new MessageActivity('hello')
+        .withFrom({ id: 'user-1', name: 'Test User', role: 'user' })
+        .withRecipient({
+          id: 'bot-1',
+          name: 'Test Bot',
+          role: 'bot',
+          agenticAppId: 'agent-app',
+          agenticUserId: 'agentic-user',
+          agenticAppBlueprintId: 'blueprint-id',
+          tenantId: 'tenant-id',
+        })
+        .withConversation({ id: 'conv-123', conversationType: 'personal' })
+        .withChannelId('msteams')
+        .withServiceUrl('https://service.url/')
+        .toInterface();
+
+      let files: any;
+      app.on('message', (ctx) => {
+        files = ctx.files;
+      });
+
+      await app.process({ token, body: incomingActivity });
+
+      expect(files).toBeDefined();
+      expect(files.sharePointCredential).toBeUndefined();
+    });
+
+    it('never sends the bot\'s SharePoint token on an agentic user\'s turn whose recipient has no blueprint ID', async () => {
+      // An agentic user's turn gets no SharePoint credential, whatever IDs its recipient has.
+      const body = agenticUserMessage();
+      delete (body.recipient as any).agenticAppBlueprintId;
+
+      const getSharePointToken = jest.spyOn((app as any).tokenManager, 'getSharePointToken');
+      const get = jest.spyOn(HttpClient.prototype, 'get');
+
+      let sharePointCredential: unknown = 'unset';
+      let read: Promise<unknown> | undefined;
+      app.on('message', async ({ files }) => {
+        sharePointCredential = (files as any).sharePointCredential;
+        const file = await files.first();
+        read = file!.download();
+        await read.catch(() => undefined);
+      });
+
+      await app.process({ token, body });
+
+      expect(sharePointCredential).toBeUndefined();
+      await expect(read).rejects.toBeInstanceOf(FileCredentialError);
+      expect(getSharePointToken).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
     });
 
     it('keeps the files credential off the public context type', () => {
@@ -1024,6 +1229,9 @@ describe('App', () => {
 
       // @ts-expect-error filesBotApiCredential is constructor-only and must not appear on the public context type.
       void ctx.filesBotApiCredential;
+
+      // @ts-expect-error filesSharePointCredential is constructor-only and must not appear on the public context type.
+      void ctx.filesSharePointCredential;
     });
 
     it('reads inline images with the token of the turn\'s own API client', async () => {

@@ -81,8 +81,49 @@ export type AppOptions<TPlugin extends IPlugin> = {
    * as your bot.
    * Uses environment variable CLIENT_SECRET if not explicitly provided
    * If not available, uses ManagedIdentity to authenticate
+   *
+   * File downloads never send it, or a token issued for it, to SharePoint.
+   * SharePoint doesn't support tokens issued for a client secret for file
+   * downloads. Inline images are read with the bot's usual Bot API
+   * token. To download files users share in personal chats, also set
+   * `clientCertificatePath`, `clientCertificateBase64`,
+   * `managedIdentityClientId` or `token`.
    */
   readonly clientSecret?: string;
+
+  /**
+   * client certificate path - Path to a PEM or PFX (PKCS#12) file holding your
+   * application's certificate and its private key. The format is read from the
+   * content.
+   * Uses environment variable CLIENT_CERTIFICATE_PATH if not explicitly provided
+   *
+   * Only used for the SharePoint tokens the file download helpers send, and
+   * only when `managedIdentityClientId` isn't set. It isn't used for the bot's
+   * other tokens, including the ones `getAppToken` returns.
+   */
+  readonly clientCertificatePath?: string;
+
+  /**
+   * client certificate base64 - Your application's certificate and its private
+   * key as a base64-encoded PFX (PKCS#12), for example from a Key Vault
+   * reference. Used like `clientCertificatePath`, which wins when both are set.
+   * Uses environment variable CLIENT_CERTIFICATE_BASE64 if not explicitly provided
+   */
+  readonly clientCertificateBase64?: string;
+
+  /**
+   * client certificate password - Password for an encrypted PEM private key or
+   * a PFX.
+   * Uses environment variable CLIENT_CERTIFICATE_PASSWORD if not explicitly provided
+   */
+  readonly clientCertificatePassword?: string;
+
+  /**
+   * Send the certificate chain (x5c) with each token request, for apps that use
+   * subject name and issuer authentication. Defaults to false.
+   * Uses environment variable SEND_X5C (`true` or `false`) if not explicitly provided
+   */
+  readonly sendX5C?: boolean;
 
   /**
    * Application ID URI from the Azure portal. Used for user authentication.
@@ -106,6 +147,14 @@ export type AppOptions<TPlugin extends IPlugin> = {
    * Pass a function — `(scope, tenantId?) => string` — if the app only ever
    * authenticates as itself, or an object implementing `ITokenProvider` if it
    * also acts with an AgenticIdentity.
+   *
+   * The file download helpers also use it for SharePoint tokens, unless
+   * `managedIdentityClientId` or a certificate is set. SharePoint doesn't
+   * support tokens issued for a client secret for file downloads, so those must come from a certificate or
+   * federated identity credential, for the scope and tenant passed in.
+   *
+   * It must return a token for the scope it's given, because the SDK sends
+   * that token to the scope's host.
    */
   readonly token?: TokenProvider;
 
@@ -116,6 +165,10 @@ export type AppOptions<TPlugin extends IPlugin> = {
    *   - Same as client id, uses User Managed Identity for auth
    *   - "system", uses System Managed Identity in a Federated Identity Credentials
    *   - Different from client id or system, uses UMI in a Federated Identity Credentials
+   *
+   * The file download helpers also use it for SharePoint tokens, even when
+   * `clientSecret` is set. They use it ahead of a certificate and `token`, so
+   * when it's set, those aren't used for file downloads.
    */
   managedIdentityClientId?: 'system' | (string & {});
 

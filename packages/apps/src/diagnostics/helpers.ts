@@ -1,5 +1,5 @@
 import { metrics, SpanStatusCode, trace } from '@opentelemetry/api';
-import type { Counter, Histogram, Meter, MetricAttributes, Span, Tracer } from '@opentelemetry/api';
+import type { Counter, Histogram, Meter, MetricAttributes, ObservableGauge, Span, Tracer } from '@opentelemetry/api';
 
 import pkg from '../../package.json';
 
@@ -15,6 +15,14 @@ let handlerUnmatchedCounter: Counter<MetricAttributes> | undefined;
 let oauthOperationsCounter: Counter<MetricAttributes> | undefined;
 let oauthOperationDurationHistogram: Histogram<MetricAttributes> | undefined;
 let oauthErrorsCounter: Counter<MetricAttributes> | undefined;
+let configuredCredentialsGauge: ObservableGauge<MetricAttributes> | undefined;
+let appTokenClientSecretSharePointCounter: Counter<MetricAttributes> | undefined;
+let filesDownloadRequestsCounter: Counter<MetricAttributes> | undefined;
+
+/** The distinct sets of credential attributes reported so far, keyed by their JSON. */
+const configuredCredentials = new Map<string, MetricAttributes>();
+
+const ENTRA_ERROR_CODE = /\bAADSTS\d+\b/;
 
 /**
  * @internal
@@ -165,6 +173,73 @@ export function recordTeamsBotOAuthError(connectionName: string, operation: stri
     [APP_ATTRIBUTE_NAMES.oauthOperation]: operation,
     [APP_ATTRIBUTE_NAMES.oauthErrorType]: errorType,
   });
+}
+
+/**
+ * @internal
+ * Records the kinds of credential an app is configured with. An observable gauge
+ * reports each distinct set of attributes with the value 1 on every collection.
+ */
+export function recordTeamsBotConfiguredCredentials(attributeSets: MetricAttributes[]): void {
+  for (const attributes of attributeSets) {
+    configuredCredentials.set(JSON.stringify(attributes), attributes);
+  }
+
+  if (!configuredCredentialsGauge) {
+    configuredCredentialsGauge = getTeamsBotApplicationMeter().createObservableGauge(APP_METRIC_NAMES.authCredentials, {
+      description: 'The kinds of credential Teams apps are configured with. Always 1.',
+    });
+    configuredCredentialsGauge.addCallback((result) => {
+      for (const attributes of configuredCredentials.values()) {
+        result.observe(1, attributes);
+      }
+    });
+  }
+}
+
+/**
+ * @internal
+ * Records getAppToken returning a token issued for a client secret for a SharePoint scope.
+ */
+export function recordTeamsBotAppTokenClientSecretSharePoint(): void {
+  appTokenClientSecretSharePointCounter ??= getTeamsBotApplicationMeter().createCounter(
+    APP_METRIC_NAMES.appTokenClientSecretSharePoint,
+    {
+      description: 'Number of tokens issued for a client secret that getAppToken returned for a SharePoint scope.',
+    }
+  );
+  appTokenClientSecretSharePointCounter.add(1);
+}
+
+/**
+ * @internal
+ * Records a request the file helpers sent to a personal file's download URL, or a download stopped because there was no SharePoint token for a URL that isn't pre-authorized. A request that failed carries its error reason.
+ */
+export function recordTeamsBotFilesDownloadRequest(attributes: MetricAttributes): void {
+  filesDownloadRequestsCounter ??= getTeamsBotApplicationMeter().createCounter(APP_METRIC_NAMES.filesDownloadRequests, {
+    description: 'Number of requests the file helpers sent to a personal file\'s download URL, plus downloads stopped because there was no SharePoint token for a URL that isn\'t pre-authorized.',
+  });
+  filesDownloadRequestsCounter.add(1, attributes);
+}
+
+/**
+ * @internal
+ * The first Entra error code, such as `AADSTS700016`, in an error's message or
+ * the messages of its causes. `undefined` when there's none.
+ */
+export function entraErrorCodeOf(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current != null && depth < 5; depth++) {
+    const message = current instanceof Error ? current.message : String(current);
+    const match = ENTRA_ERROR_CODE.exec(message);
+    if (match) {
+      return match[0];
+    }
+
+    current = current instanceof Error ? current.cause : undefined;
+  }
+
+  return undefined;
 }
 
 /**

@@ -16,7 +16,8 @@ export function getInjectedUrl(
   }
 
   for (const param of params.path ?? []) {
-    url = url.replace(`{${param}}`, data[param]);
+    const value = encodeURIComponent(String(data[param])).replace(/%40/g, '@');
+    url = url.replace(`{${param}}`, () => value);
   }
 
   return `${url}${qs.stringify(query, { addQueryPrefix: true, arrayFormat: 'comma' })}`;

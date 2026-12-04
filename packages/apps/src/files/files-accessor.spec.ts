@@ -114,10 +114,8 @@ describe('FilesAccessor', () => {
 
   it('skips a malformed-content file even when a contentUrl survives', async () => {
     // `content` and `contentUrl` are sibling fields read independently, so content that fails the shape check zeroes
-    // `downloadUrl` while `contentUrl` survives. That alone must not open the Graph route: the route exists for the
-    // agentic shape, which is content that parsed and declares no `downloadUrl`. Routing a payload the SDK has
-    // already judged malformed would spend a Graph credential on bad data, and before the route existed this
-    // attachment was skipped.
+    // `downloadUrl` while `contentUrl` survives. On a bot turn a file is read only from its `downloadUrl`, so the
+    // `contentUrl` alone must not make it listable.
     const attachment: Attachment = {
       contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
       name: 'weird.pdf',
@@ -131,8 +129,8 @@ describe('FilesAccessor', () => {
   });
 
   it('surfaces a file.download.info carrying a non-string uniqueId alongside a valid downloadUrl', async () => {
-    // The `downloadUrl` is usable, and with no `contentUrl` to fall back on, rejecting the whole `content` over the
-    // metadata beside it drops a fetchable file out of `list()` entirely rather than merely changing its route.
+    // The `downloadUrl` is usable, so rejecting the whole `content` over the metadata beside it would drop a
+    // fetchable file out of `list()`.
     const attachment: Attachment = {
       contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
       name: 'weird.pdf',
@@ -143,6 +141,18 @@ describe('FilesAccessor', () => {
 
     expect(files).toHaveLength(1);
     expect(files[0].uniqueId).toBeUndefined();
+  });
+
+  it('keeps a file whose tenantId isn\'t a string', async () => {
+    const attachment: Attachment = {
+      contentType: FILE_DOWNLOAD_INFO_CONTENT_TYPE,
+      name: 'weird.pdf',
+      content: { downloadUrl: 'https://download.example/weird.pdf', tenantId: 42 },
+    };
+
+    const files = await new FilesAccessor(activityWith([attachment]), log).list();
+
+    expect(files).toHaveLength(1);
   });
 
   it('ignores unknown extra properties on the content payload', async () => {

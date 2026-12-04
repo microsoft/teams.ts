@@ -6,6 +6,9 @@ import { FileFetch } from './download';
 import { FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { IncomingFile, IIncomingFileInit } from './incoming-file';
 
+/** A pre-authorized URL with a synthetic value that expired in 2001. */
+const EXPIRED_URL = `https://download.example/notes.txt?tempauth=x.${Buffer.from(JSON.stringify({ exp: '1000000000' })).toString('base64url')}.x`;
+
 function personalFile(init?: Partial<IIncomingFileInit>): IncomingFile {
   return new IncomingFile({
     name: 'notes.txt',
@@ -78,7 +81,7 @@ describe('IncomingFile', () => {
   describe('expired download URL', () => {
     it('throws FileUrlExpiredError with reason "firstFetch" when the very first fetch is unauthorized', async () => {
       const { fetch } = sequenceFetch([new Response(null, { status: 401 })]);
-      const file = personalFile({ fetch });
+      const file = personalFile({ fetch, downloadUrl: EXPIRED_URL });
 
       await expect(file.download()).rejects.toMatchObject({
         constructor: FileUrlExpiredError,
@@ -88,14 +91,14 @@ describe('IncomingFile', () => {
 
     it('treats 403 the same as 401', async () => {
       const { fetch } = sequenceFetch([new Response(null, { status: 403 })]);
-      const file = personalFile({ fetch });
+      const file = personalFile({ fetch, downloadUrl: EXPIRED_URL });
 
       await expect(file.download()).rejects.toBeInstanceOf(FileUrlExpiredError);
     });
 
     it('throws reason "reread" when a later fetch lapses after an earlier success', async () => {
       const { fetch } = sequenceFetch([jsonBody('first read ok'), new Response(null, { status: 401 })]);
-      const file = personalFile({ fetch });
+      const file = personalFile({ fetch, downloadUrl: EXPIRED_URL });
 
       expect((await file.download()).text()).toBe('first read ok');
       await expect(file.download()).rejects.toMatchObject({
@@ -147,11 +150,11 @@ describe('IncomingFile', () => {
       expect(calls).toHaveLength(0);
     });
 
-    it('throws on a non-auth error response', async () => {
+    it('throws FileDownloadError on a non-auth error response', async () => {
       const { fetch } = sequenceFetch([new Response(null, { status: 500, statusText: 'Server Error' })]);
       const file = personalFile({ fetch });
 
-      await expect(file.download()).rejects.toThrow(/failed to download file: 500/);
+      await expect(file.download()).rejects.toMatchObject({ name: 'FileDownloadError', reason: 'failed', status: 500 });
     });
   });
 

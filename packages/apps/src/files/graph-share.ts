@@ -10,7 +10,7 @@ export function encodeSharingUrl(url: string): string {
 /**
  * Whether a Graph host root is safe to send a bearer token to.
  *
- * The download URL is already required to be https, and it carries no bearer. This one does, so it gets at least the same check. Loopback over http stays allowed so a mock Graph in local development still works.
+ * The download URL is already required to be https. This one carries a Graph token, so it gets at least the same check. Loopback over http stays allowed so a mock Graph in local development still works.
  */
 function isSafeGraphRoot(root: string): boolean {
   try {

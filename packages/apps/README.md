@@ -30,6 +30,8 @@ Read the full docs at [aka.ms/teams-sdk-ts](https://aka.ms/teams-sdk-ts).
 npm install @microsoft/teams.apps
 ```
 
+A .pfx or .p12 certificate for file downloads (`CLIENT_CERTIFICATE_PATH` or `CLIENT_CERTIFICATE_BASE64`) also needs `npm install node-forge`; a PEM certificate doesn't.
+
 ## Hello Teams agent
 
 ```ts

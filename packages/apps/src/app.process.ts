@@ -24,7 +24,7 @@ import {
   withAgent365Baggage,
   type IAgent365BaggageOptions
 } from './diagnostics/agent365-baggage';
-import { APP_ATTRIBUTE_NAMES, APP_HANDLER_DISPATCH, APP_SPAN_NAMES } from './diagnostics/constants';
+import { APP_ATTRIBUTE_NAMES, APP_HANDLER_DISPATCH, APP_SPAN_NAMES, AppAuthCredentialKind } from './diagnostics/constants';
 import {
   getTeamsBotApplicationTracer,
   recordTeamsBotActivityReceived,
@@ -36,7 +36,7 @@ import {
   recordTeamsBotActivityProcessDuration
 } from './diagnostics/helpers';
 import { IActivityEvent, IActivitySentEvent } from './events';
-import { selectFilesCredential, selectInlineImageCredential } from './files-credential';
+import { selectFilesCredential, selectInlineImageCredential, selectSharePointCredential } from './files-credential';
 import { Router } from './router';
 import type { Route } from './router/route';
 import { IRoutes } from './routes';
@@ -76,6 +76,15 @@ export interface IActivityProcessorOptions<TPlugin extends IPlugin = IPlugin> {
   readonly getAppGraphToken: (tenantId?: string) => Promise<IToken | null>;
   /** Acquires a Microsoft Graph token for an Agentic User, or `null` when the app has no credentials or the identity is not user-backed. */
   readonly getAgenticGraphToken: (identity: AgenticIdentity, tenantId?: string) => Promise<IToken | null>;
+  /**
+   * Acquires the bot's app-only SharePoint token for a scope in a tenant, never
+   * with a client secret, or `null` when the app has no other credential.
+   */
+  readonly getSharePointToken: (scope: string, tenantId?: string) => Promise<IToken | null>;
+  /** Acquires an agentic app instance's own app-only SharePoint token for a scope in a tenant. */
+  readonly getAgenticSharePointToken: (scope: string, agenticAppId: string, tenantId?: string) => Promise<IToken | null>;
+  /** The kind of credential `getSharePointToken` uses, for telemetry. */
+  readonly getSharePointCredentialKind?: () => AppAuthCredentialKind;
   readonly activitySender: IActivitySender;
   readonly api: ApiClient;
   readonly client: HttpClient;
@@ -276,12 +285,12 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
 
       // Resolved at fetch time rather than eagerly, so a turn that never touches files pays nothing for it.
       //
-      // An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given.
+      // An agentic user reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agentic user, so it would 403 on exactly the files the agentic user was given. Any other turn gets no Graph credential.
       const filesCredential = selectFilesCredential({
         agenticIdentity,
+        recipient: activity.recipient,
         tenantId: extractTenantId(activity),
         graphBaseUrlRoot: this.options.graphBaseUrl,
-        getAppGraphToken: (t) => this.options.getAppGraphToken(t),
         getAgenticGraphToken: (i, t) => this.options.getAgenticGraphToken(i, t),
       });
 
@@ -290,6 +299,16 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
         agenticIdentity,
         serviceUrl: activity.serviceUrl,
         getToken: () => apiClient.http.token,
+      });
+
+      // On a Teams turn, a personal file's `downloadUrl` is read with the bot's or the agentic app instance's own app-only SharePoint token. An agentic user's turn has none.
+      const filesSharePointCredential = selectSharePointCredential({
+        channelId: activity.channelId,
+        recipient: activity.recipient,
+        tenantId: extractTenantId(activity),
+        credentialKind: this.options.getSharePointCredentialKind?.(),
+        getSharePointToken: (s, t) => this.options.getSharePointToken(s, t),
+        getAgenticSharePointToken: (s, a, t) => this.options.getAgenticSharePointToken(s, a, t),
       });
 
       const context = new ActivityContext({
@@ -311,6 +330,7 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
         getOAuthConnectionStatus: this.options.getOAuthConnectionStatus,
         filesCredential,
         filesBotApiCredential,
+        filesSharePointCredential,
         activitySender,
         ...pluginContexts,
         replyMode: this.options.getReplyMode(),
