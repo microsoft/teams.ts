@@ -73,7 +73,8 @@ export class A2APeerClient {
       await client.sendMessage(params);
     } catch (err) {
       throw new Error(
-        `Peer ${this._config.peerName} rejected handoff: ${(err as Error).message ?? 'unknown'}`
+        `Peer ${this._config.peerName} rejected handoff: ${(err as Error).message ?? 'unknown'}`,
+        { cause: err }
       );
     }
   }

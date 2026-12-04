@@ -1,6 +1,6 @@
 import eslint from '@eslint/js';
 import tseslint from 'typescript-eslint';
-import importPlugin from 'eslint-plugin-import';
+import importPlugin from 'eslint-plugin-import-x';
 import stylistic from '@stylistic/eslint-plugin';
 
 import { fileURLToPath } from "node:url";
@@ -44,9 +44,9 @@ export default tseslint.config(
       'grouped-accessor-pairs': ['error', 'getBeforeSet'],
 
       // imports
-      'import/no-unresolved': 'off',
-      'import/named': 'off',
-      'import/order': [
+      'import-x/no-unresolved': 'off',
+      'import-x/named': 'off',
+      'import-x/order': [
         'error',
         {
           'newlines-between': 'always-and-inside-groups',

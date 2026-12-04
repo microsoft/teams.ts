@@ -11,7 +11,7 @@ const orderImports = {
   create(context) {
     return {
       Program(node) {
-        const sourceCode = context.getSourceCode();
+        const sourceCode = context.sourceCode;
         const imports = node.body.filter((node) => node.type === 'ImportDeclaration');
 
         // If there are no imports, don't try to fix anything

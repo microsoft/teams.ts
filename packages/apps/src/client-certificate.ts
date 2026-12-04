@@ -84,7 +84,7 @@ function readCertificateFile(path: string) {
     return readFileSync(path);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`the file ${path} doesn't exist`);
+      throw new Error(`the file ${path} doesn't exist`, { cause: err });
     }
 
     throw err;
