@@ -14,7 +14,7 @@ jest.mock('./jwt-validator', () => {
 
 describe('InboundActivityTokenValidator', () => {
   const mockClientId = 'test-client-id';
-  const mockTenantId = 'test-tenant-id';
+  const mockTenantId = 'a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d';
   const mockServiceUrl = 'https://smba.trafficmanager.net/amer/';
 
   let mockValidateAccessToken: jest.Mock;
@@ -272,8 +272,9 @@ describe('InboundActivityTokenValidator', () => {
       const validator = new InboundActivityTokenValidator(mockClientId, mockTenantId);
       mockValidateAccessToken.mockResolvedValue({ appid: AGENT_365_PLATFORM_APP_ID, sub: 'agent-id' });
 
+      const tenantIdFor = (i: number) => `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`;
       for (let i = 0; i < 101; i++) {
-        const tenantId = `tenant-${i}`;
+        const tenantId = tenantIdFor(i);
         const token = createUnverifiedToken({
           iss: `https://login.microsoftonline.com/${tenantId}/v2.0`,
           tid: tenantId,
@@ -283,8 +284,58 @@ describe('InboundActivityTokenValidator', () => {
 
       const cache = (validator as any).entraValidatorsByTenantId as Map<string, JwtValidator>;
       expect(cache.size).toBe(100);
-      expect(cache.has('tenant-0')).toBe(false);
-      expect(cache.has('tenant-100')).toBe(true);
+      expect(cache.has(tenantIdFor(0))).toBe(false);
+      expect(cache.has(tenantIdFor(100))).toBe(true);
+    });
+
+    it.each([
+      ['a path and query injection', 'attacker-tenant/discovery/v2.0/keys?appid=attacker-app&x='],
+      ['a fragment injection', 'attacker-tenant/discovery/v2.0/keys?appid=attacker-app#'],
+      ['a GUID followed by a path', 'a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d/discovery/keys?appid=attacker-app#'],
+      ['an encoded slash', 'a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d%2F'],
+      ['a multi-tenant alias', 'common'],
+      ['a domain name', 'contoso.onmicrosoft.com'],
+    ])('should reject Entra tokens whose tid is %s before fetching signing keys', async (_, tid) => {
+      const validator = new InboundActivityTokenValidator(mockClientId, mockTenantId);
+      mockValidateAccessToken.mockResolvedValue({ azp: AGENT_365_PLATFORM_APP_ID, sub: 'agent-id' });
+      const token = createUnverifiedToken({
+        iss: `https://login.microsoftonline.com/${tid}/`,
+        tid,
+      });
+
+      await expect(validator.check(`Bearer ${token}`, { serviceUrl: mockServiceUrl }))
+        .rejects.toThrow('Entra inbound token tid is not a valid tenant ID');
+      // Only the Bot Framework validator from the constructor; no Entra validator or key fetch.
+      expect(JwtValidator).toHaveBeenCalledTimes(1);
+      expect(mockValidateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a JWKS path after the tenant', `https://login.microsoftonline.com/${mockTenantId}/discovery/v2.0/keys?appid=attacker-app&x=/`],
+      ['extra path after v2.0', `https://login.microsoftonline.com/${mockTenantId}/v2.0/extra`],
+      ['a v1 issuer with extra path', `https://sts.windows.net/${mockTenantId}/extra`],
+      ['another tenant', 'https://login.microsoftonline.com/00000000-0000-0000-0000-000000000001/v2.0'],
+    ])('should reject Entra tokens with %s in the issuer', async (_, iss) => {
+      const validator = new InboundActivityTokenValidator(mockClientId, mockTenantId);
+      mockValidateAccessToken.mockResolvedValue({ azp: AGENT_365_PLATFORM_APP_ID, sub: 'agent-id' });
+      const token = createUnverifiedToken({ iss, tid: mockTenantId });
+
+      await expect(validator.check(`Bearer ${token}`, { serviceUrl: mockServiceUrl }))
+        .rejects.toThrow('Entra inbound token issuer does not match its tenant');
+      expect(mockValidateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it('should accept the sovereign cloud v2 issuer for the token tenant', async () => {
+      const validator = new InboundActivityTokenValidator(mockClientId, mockTenantId, undefined, undefined, US_GOV);
+      mockValidateAccessToken.mockResolvedValue({ azp: AGENT_365_PLATFORM_APP_ID, sub: 'agent-id' });
+      const token = createUnverifiedToken({
+        iss: `https://login.microsoftonline.us/${mockTenantId}/v2.0`,
+        tid: mockTenantId,
+      });
+
+      const result = await validator.check(`Bearer ${token}`, { serviceUrl: mockServiceUrl });
+
+      expect(result.fromId).toBe('agent-id');
     });
   });
 
