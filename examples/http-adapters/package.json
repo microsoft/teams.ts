@@ -15,13 +15,13 @@
     "@hono/node-server": "^2.1.11",
     "@microsoft/teams.apps": "*",
     "express": "^5.3.0",
-    "hono": "^4.13.20",
+    "hono": "^4.13.23",
     "restify": "^12.1.0"
   },
   "devDependencies": {
     "@microsoft/teams.config": "*",
     "@types/express": "^5.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/restify": "^8.5.12",
     "dotenv": "^18.0.10",
     "tsx": "^4.23.15",
