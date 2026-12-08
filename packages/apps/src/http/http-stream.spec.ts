@@ -296,6 +296,78 @@ describe('HttpStream', () => {
     });
   });
 
+  test('keeps the successful stream id and sequence after a chunk listener throws', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    const error = new Error('Chunk listener failed');
+    stream.events.once('chunk', () => { throw error; });
+    stream.emit('First');
+    await jest.runAllTimersAsync();
+    expect(logger.error).toHaveBeenCalledWith(error, 'flush failed');
+
+    stream.emit(' second');
+    await jest.runAllTimersAsync();
+    await expect(stream.close()).resolves.toMatchObject({ text: 'First second' });
+
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(3);
+    expect(client.conversations.createActivity).toHaveBeenNthCalledWith(
+      2, 'conversation-id', expect.objectContaining({
+        type: 'typing', id: 'activity-1', text: 'First second',
+        channelData: expect.objectContaining({ streamSequence: 2, streamId: 'activity-1' }),
+      })
+    );
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-1' })
+    );
+  });
+
+  test('keeps the successful final result when a close listener throws without resending', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    const error = new Error('Close listener failed');
+    const onClose = jest.fn();
+    let closedDuringNotification: boolean | undefined;
+    stream.events.on('close', onClose);
+    stream.events.once('close', () => {
+      closedDuringNotification = stream.closed;
+      throw error;
+    });
+    stream.emit('Answer');
+    await jest.runAllTimersAsync();
+
+    await expect(stream.close()).rejects.toBe(error);
+    expect(closedDuringNotification).toBe(true);
+    expect(stream.closed).toBe(true);
+    await expect(stream.close()).resolves.toMatchObject({
+      type: 'message', id: 'activity-2', text: 'Answer',
+    });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('preserves a fresh message started by a successful close listener', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    stream.events.once('close', () => { stream.emit('Second'); });
+    stream.emit('First');
+    await jest.runAllTimersAsync();
+
+    const first = await stream.close();
+    await jest.runAllTimersAsync();
+    expect(stream.closed).toBe(false);
+    const second = await stream.close();
+
+    expect(first).toMatchObject({ text: 'First' });
+    expect(second).toMatchObject({ text: 'Second' });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(4);
+    const nextStart: ITypingActivityInput = client.conversations.createActivity.mock.calls[2][1];
+    expect(nextStart).toMatchObject({ type: 'typing', text: 'Second' });
+    expect(nextStart.id).toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-3', text: 'Second' })
+    );
+  });
+
   test('stream multiple emits with timer', async () => {
     const stream = new HttpStream(client, ref, logger);
     mockCreate();

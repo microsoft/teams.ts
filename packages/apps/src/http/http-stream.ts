@@ -278,8 +278,6 @@ export class HttpStream implements IStreamer {
       }
     }
 
-    this.events.emit('close', res);
-
     // Reset buffered message state; keep terminal status and the close result so
     // repeated close() calls stay idempotent until the next emit/update.
     this.index = 0;
@@ -288,6 +286,7 @@ export class HttpStream implements IStreamer {
     this.channelData = {};
     this.finalActivity = undefined;
     this._result = res;
+    this.events.emit('close', res);
     this._logger.debug(res);
     return res;
   }
@@ -490,11 +489,11 @@ export class HttpStream implements IStreamer {
       }
       throw err;
     }
-    this.events.emit('chunk', res);
     this.index++;
     if (!this.id) {
       this.id = res.id;
     }
+    this.events.emit('chunk', res);
   }
 
   /**
