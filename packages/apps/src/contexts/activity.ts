@@ -18,6 +18,7 @@ import {
 import { EventEmitter, Client as HttpClient, ILogger, IStorage } from '@microsoft/teams.common';
 
 import { ApiClient, GraphClient } from '../api';
+import { ContextStreamer } from '../context-streamer';
 import { BotApiCredential, GraphCredential, SharePointCredential } from '../files/download';
 import { FilesAccessor } from '../files/files-accessor';
 import { IFilesAccessor } from '../files/types';
@@ -477,7 +478,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
     this.replyMode = replyMode;
     this.next = next;
     const placement = this.getInboundReplyChainPlacement();
-    this.stream = activitySender.createStream(
+    this.stream = new ContextStreamer(activitySender.createStream(
       value.ref,
       placement
         ? {
@@ -487,7 +488,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
             },
           }
         : undefined
-    );
+    ));
     this.connectionName = value.connectionName;
     this.files = new FilesAccessor(
       this.activity,

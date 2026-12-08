@@ -14,10 +14,10 @@ import {
   TokenExchangeResource,
   TokenPostResource,
 } from '@microsoft/teams.api';
-import { Client as HttpClient, ILogger, IStorage } from '@microsoft/teams.common';
+import { Client as HttpClient, EventEmitter, ILogger, IStorage } from '@microsoft/teams.common';
 
 import { ApiClient, GraphClient } from '../api';
-import { ReplyMode, ReplyOptions } from '../types';
+import { IStreamer, IStreamerEvents, ReplyMode, ReplyOptions } from '../types';
 
 import {
   ActivityContext,
@@ -42,8 +42,17 @@ describe('ActivityContext', () => {
   let context: ActivityContext;
 
   beforeEach(() => {
+    const stream: IStreamer = {
+      events: new EventEmitter<IStreamerEvents>(),
+      canceled: false,
+      closed: false,
+      emit: jest.fn(),
+      update: jest.fn(),
+      clearText: jest.fn(),
+      close: jest.fn(),
+    };
     mockSender = {
-      createStream: jest.fn().mockReturnValue({ write: jest.fn() }),
+      createStream: jest.fn().mockReturnValue(stream),
       send: jest.fn().mockResolvedValue({ id: 'sent-1' }),
     };
 
