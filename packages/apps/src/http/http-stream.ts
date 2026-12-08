@@ -63,6 +63,7 @@ export class HttpStream implements IStreamer {
   private _flushing: boolean = false;
   private _timedOut: boolean = false;
   private _retired: boolean = false;
+  private _firstRequestFailure?: { error: unknown };
   private readonly _totalTimeout = 30000; // 30 seconds
 
   /**
@@ -121,7 +122,7 @@ export class HttpStream implements IStreamer {
       | ITypingActivityInput
       | string
   ) {
-    // Emitting after close or a retired Plan cycle starts a fresh stream cycle.
+    // Emitting after close or a retired cycle starts a fresh stream cycle.
     if (this.closed || this._retired) {
       this._logger.debug('starting a new streamed message');
       this.resetForNextStream();
@@ -178,6 +179,8 @@ export class HttpStream implements IStreamer {
   /**
    * Close the stream by sending the final message.
    * Waits for all queued activities to flush.
+   * A classified first-request rejection is reported once, without sending a final message.
+   * The next emit or update starts a fresh cycle without the rejected content.
    * A Plan timeout or final Plan conflict discards the failed cycle and raises once.
    * Further closes return undefined until the next emit or update starts a fresh cycle.
    */
@@ -193,7 +196,7 @@ export class HttpStream implements IStreamer {
       return;
     }
 
-    if (!this.index && !this.queue.length && !this._flushing) {
+    if (!this._firstRequestFailure && !this.index && !this.queue.length && !this._flushing) {
       this._logger.debug('closed with no content');
       return;
     }
@@ -202,6 +205,15 @@ export class HttpStream implements IStreamer {
     const start = Date.now();
 
     while (this.queue.length || !this.id || this._flushing) {
+      if (this._retired) return;
+
+      if (this._firstRequestFailure) {
+        const { error } = this._firstRequestFailure;
+        this.resetCurrentStream();
+        this._retired = true;
+        throw error;
+      }
+
       if (Date.now() - start > this._totalTimeout) {
         this._logger.warn('Timeout while waiting for id and queue to flush');
         return;
@@ -349,7 +361,7 @@ export class HttpStream implements IStreamer {
    */
   protected async flush() {
     // if locked or no queue, return early
-    if (!this.queue.length || this._flushing) return;
+    if (!this.queue.length || this._flushing || this._firstRequestFailure) return;
 
     this._flushing = true;
 
@@ -424,6 +436,9 @@ export class HttpStream implements IStreamer {
         this._timeout = setTimeout(this.flush.bind(this), 500);
       }
     } catch (err) {
+      if (!this.id && (err instanceof TerminalStreamError || err instanceof PlanConflictStreamError)) {
+        this._firstRequestFailure = { error: err };
+      }
       this._logger.error(err, 'flush failed');
     } finally {
       this._flushing = false;
@@ -570,6 +585,7 @@ export class HttpStream implements IStreamer {
   }
 
   private resetCurrentStream() {
+    this._firstRequestFailure = undefined;
     this._retired = false;
     this.index = 0;
     this.id = undefined;

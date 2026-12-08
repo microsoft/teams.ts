@@ -1,6 +1,6 @@
 import { context, propagation, ROOT_CONTEXT } from '@opentelemetry/api';
 import type { Baggage, Context, ContextManager, Span, Tracer } from '@opentelemetry/api';
-import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
+import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 
 import { ActivityParams, AgenticIdentity, ConversationClient, IMessageActivity, InvokeResponse, ISignInFailureInvokeActivity, ITaskFetchInvokeActivity, IToken, MessageActivity, SentActivity, TaskModuleResponse, TokenStatus } from '@microsoft/teams.api';
 import { Client as HttpClient, IStorage } from '@microsoft/teams.common';
@@ -143,6 +143,55 @@ describe('App', () => {
   });
 
   describe('process', () => {
+    it.each([false, true])('surfaces first stream rejection without replaying a handled close (handled: %s)', async (handled) => {
+      jest.useFakeTimers();
+      try {
+        const message = 'Reply chain not supported in this conversation';
+        const rejection = new AxiosError('Forbidden', '403', undefined, undefined, {
+          status: 403, statusText: 'Forbidden', headers: {},
+          config: { headers: new AxiosHeaders() },
+          data: { error: { message } },
+        });
+        const create = jest.spyOn(ConversationClient.prototype, 'createReplyChainActivity').mockRejectedValue(rejection);
+        const fallback = jest.spyOn(ConversationClient.prototype, 'createActivity');
+        const onError = jest.fn();
+        const onSent = jest.fn();
+        let caught: unknown;
+        app.event('error', onError);
+        app.event('activity.sent', onSent);
+        app.on('message', async (ctx) => {
+          ctx.stream.emit('Rejected answer');
+          if (handled) {
+            try {
+              await ctx.stream.close();
+            } catch (error) {
+              caught = error;
+            }
+          }
+        });
+
+        const processing = app.process({
+          token,
+          body: new MessageActivity('hello').withId('105').withChannelData({
+            chat: { id: 'chat-id' }, replyChain: { id: '100' },
+          }).toInterface(),
+        });
+        await jest.runAllTimersAsync();
+        const response = await processing;
+
+        expect(response.status).toBe(handled ? 200 : 500);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(onSent).not.toHaveBeenCalled();
+        const error: unknown = handled ? caught : onError.mock.calls[0]?.[0].error;
+        expect(error).toBeInstanceOf(TerminalStreamError);
+        expect(error).toHaveProperty('message', message);
+        expect(onError).toHaveBeenCalledTimes(handled ? 0 : 1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('loads, exposes, persists, and seals per-turn state', async () => {
       const data = new Map<string, string>();
       const storage: IStorage<string, string> = {

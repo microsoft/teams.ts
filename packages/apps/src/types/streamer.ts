@@ -138,6 +138,10 @@ export interface IStreamer {
   /**
    * Finalize the current streamed message.
    *
+   * Rejects once for a classified terminal or Plan-conflict rejection before a stream ID was assigned.
+   * Later closes do not resend or report that rejected cycle again.
+   * The next emit or update starts a fresh cycle without the rejected content.
+   *
    * Closing is idempotent until the next emit or update. Emitting or
    * updating after close starts a new streamed message using the same
    * stream instance.
