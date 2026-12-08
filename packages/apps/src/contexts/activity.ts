@@ -477,18 +477,21 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
     this.getOAuthConnectionStatus = getOAuthConnectionStatus;
     this.replyMode = replyMode;
     this.next = next;
-    const placement = this.getInboundReplyChainPlacement();
-    this.stream = new ContextStreamer(activitySender.createStream(
-      value.ref,
-      placement
-        ? {
-            replyChain: {
-              chatOrChannelId: placement.chatOrChannelId,
-              replyChainId: placement.replyChainId,
-            },
-          }
-        : undefined
-    ));
+    const createStream = (): IStreamer => {
+      const placement = this.getInboundReplyChainPlacement();
+      return activitySender.createStream(
+        value.ref,
+        placement
+          ? {
+              replyChain: {
+                chatOrChannelId: placement.chatOrChannelId,
+                replyChainId: placement.replyChainId,
+              },
+            }
+          : undefined
+      );
+    };
+    this.stream = new ContextStreamer(createStream());
     this.connectionName = value.connectionName;
     this.files = new FilesAccessor(
       this.activity,
