@@ -1,5 +1,6 @@
-import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
+import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 
+import { Client } from '@microsoft/teams.api';
 import type { IMessageActivityInput, ITypingActivityInput } from '@microsoft/teams.api';
 
 import type { IStreamer } from '../index';
@@ -85,25 +86,100 @@ describe('HttpStream', () => {
       jest.clearAllTimers();
     });
 
-    test('creates the first chunk in the reply chain and sends the rest to the conversation', async () => {
+    test.each(['personal', 'groupChat'])('keeps every %s stream request in the reply chain', async (conversationType) => {
       client.conversations.createReplyChainActivity = jest.fn(async (_c: any, _r: any, activity: any) => ({ ...activity, id: 'stream-1' }));
       mockCreate();
-      const stream = new HttpStream(client, { ...ref, activityId: 'inbound-1' }, logger, { replyChain });
+      const stream = new HttpStream(client, {
+        ...ref, activityId: 'inbound-1', conversation: { ...ref.conversation, conversationType },
+      }, logger, { replyChain });
 
       stream.emit('one');
       await jest.advanceTimersByTimeAsync(0);
       stream.emit('two');
       await jest.advanceTimersByTimeAsync(600);
+      await stream.close();
 
-      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(3);
       expect(client.conversations.createReplyChainActivity).toHaveBeenCalledWith(
         'chat-id',
         'root-1',
         expect.objectContaining({ type: 'typing', replyToId: 'inbound-1' })
       );
-      expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
-      expect(client.conversations.createActivity.mock.calls[0][0]).toBe('conversation-id');
-      expect(client.conversations.createActivity.mock.calls[0][1].id).toBe('stream-1');
+      expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
+        'chat-id', 'root-1', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'onetwo' })
+      );
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['personal', 'emit'], ['personal', 'update'],
+      ['groupChat', 'emit'], ['groupChat', 'update'],
+      ['channel', 'update'], ['unplaced', 'update'],
+    ] as const)('uses the expected wire route for %s starting with %s', async (scope, start) => {
+      const requests: { method?: string; path: string; payload: IMessageActivityInput | ITypingActivityInput }[] = [];
+      const card = { contentType: 'application/vnd.microsoft.card.adaptive', content: { type: 'AdaptiveCard', version: '1.5', body: [] } };
+      const plan = { type: 'planInfo' as const, planType: 'complete' as const };
+      jest.replaceProperty(axios.defaults, 'adapter', async (config: InternalAxiosRequestConfig) => {
+        requests.push({ method: config.method, path: new URL(config.url ?? '').pathname, payload: JSON.parse(config.data) });
+        return {
+          config, headers: {}, statusText: '',
+          status: requests.length === 1 ? 201 : 202,
+          data: requests.length === 1 ? { id: 'stream-1' } : '',
+        };
+      });
+      try {
+        const api = new Client('https://example.test');
+        const stream = new HttpStream(api, {
+          ...ref, conversation: { ...ref.conversation, conversationType: scope === 'unplaced' ? 'personal' : scope },
+        }, logger, scope === 'unplaced' ? undefined : { replyChain });
+        stream[start]('one');
+        await jest.runAllTimersAsync();
+        stream.emit({ type: 'message', text: 'two', attachments: [card], entities: [plan] });
+        await jest.runAllTimersAsync();
+        const result = await stream.close();
+
+        const chainPath = '/v3/conversations/chat-id/replyChains/root-1';
+        const activitiesPath = '/v3/conversations/conversation-id/activities';
+        const expected = scope === 'unplaced'
+          ? [activitiesPath, activitiesPath, activitiesPath]
+          : scope === 'channel' ? [chainPath, activitiesPath, activitiesPath] : [chainPath, chainPath, chainPath];
+        expect(requests.map(({ path }) => path)).toEqual(expected);
+        expect(requests.map(({ method }) => method)).toEqual(['post', 'post', 'post']);
+        expect(requests.slice(1).map(({ payload }) => payload.id)).toEqual(['stream-1', 'stream-1']);
+        expect(requests[2].payload).toMatchObject({
+          type: 'message', id: 'stream-1', attachments: [card], entities: expect.arrayContaining([plan]),
+          channelData: { streamType: 'final', streamId: 'stream-1' },
+        });
+        expect(result).toMatchObject({ id: 'stream-1', text: start === 'emit' ? 'onetwo' : 'two' });
+      } finally {
+        jest.restoreAllMocks();
+      }
+    });
+
+    test('keeps a placed stream timeout recovery on the plain message update route', async () => {
+      const timeout = Object.assign(new Error('Forbidden'), {
+        response: { status: 403, data: { error: { message: 'exceeded streaming time' } } },
+      });
+      client.conversations.createReplyChainActivity = jest.fn()
+        .mockResolvedValueOnce({ id: 'stream-1' }).mockRejectedValueOnce(timeout);
+      client.conversations.updateActivity.mockResolvedValue({ id: 'stream-1' });
+      mockCreate();
+      const stream = new HttpStream(client, ref, logger, { replyChain });
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      await jest.runAllTimersAsync();
+      await expect(closing).resolves.toMatchObject({ id: 'stream-1', text: 'Answer' });
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(2);
+      expect(client.conversations.updateActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.updateActivity).toHaveBeenCalledWith(
+        'conversation-id', 'stream-1', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'Answer' })
+      );
+      const payload = client.conversations.updateActivity.mock.calls[0][2];
+      expect(payload.entities).not.toContainEqual(expect.objectContaining({ type: 'streaminfo' }));
+      expect(payload.channelData).toBeUndefined();
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
     });
 
     test.each([404, 400])('does not fall back to the conversation in a chat when the reply chain route answers %s', async (status) => {
@@ -118,6 +194,37 @@ describe('HttpStream', () => {
 
       expect(client.conversations.createReplyChainActivity).toHaveBeenCalled();
       expect(client.conversations.createActivity).not.toHaveBeenCalled();
+    });
+
+    test.each([400, 404, 403])('surfaces a rejected chat-thread final without fallback (status: %s)', async (status) => {
+      const message = 'Final request rejected';
+      const rejection = new AxiosError(message, 'REJECTED', undefined, undefined, {
+        status, statusText: 'Rejected', headers: {}, config: { headers: new AxiosHeaders() },
+        data: { error: { message } },
+      });
+      const chain = { ...replyChain, replyChainId: '1680000000000' };
+      client.conversations.createReplyChainActivity = jest.fn()
+        .mockRejectedValue(rejection).mockResolvedValueOnce({ id: 'stream-1' });
+      mockCreate();
+      const stream = new HttpStream(client, ref, logger, { replyChain: chain });
+      const onClose = jest.fn();
+      stream.events.on('close', onClose);
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      const assertion = status === 403
+        ? expect(closing).rejects.toMatchObject({ name: 'TerminalStreamError', message })
+        : expect(closing).rejects.toBe(rejection);
+      await jest.runAllTimersAsync();
+      await assertion;
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(status === 403 ? 2 : 6);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
+        'chat-id', chain.replyChainId, expect.objectContaining({ type: 'message', id: 'stream-1', text: 'Answer' })
+      );
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
+      expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
     });
 
     describe('in a channel', () => {
@@ -159,6 +266,12 @@ describe('HttpStream', () => {
         expect(second.id).toBe('activity-1');
         expect(second.channelData.streamId).toBe('activity-1');
         expect(second.channelData.streamSequence).toBe(2);
+        await stream.close();
+        expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+        expect(client.conversations.createActivity).toHaveBeenCalledTimes(3);
+        expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+          'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-1' })
+        );
       });
 
       test.each([
