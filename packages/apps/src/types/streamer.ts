@@ -136,11 +136,15 @@ export interface IStreamer {
   clearText(): void;
 
   /**
-   * Finalize the current streamed message.
+   * Finalize the current streamed response.
    *
-   * Rejects once for a classified terminal or Plan-conflict rejection before a stream ID was assigned.
-   * Later closes do not resend or report that rejected cycle again.
-   * The next emit or update starts a fresh cycle without the rejected content.
+   * HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
+   * Recognized streaming-timeout responses retain their existing recovery behavior.
+   * For other failures, such as network errors or HTTP 404, 429, or 5xx responses, the next emit() or update() tries again with the buffered response.
+   * If one of those other failures remains and the response still has no stream ID, close() makes one final start attempt using the configured retry policy.
+   * If that attempt fails, close() throws the latest error.
+   * Reporting a failed start discards its buffered content; subsequent closes do not resend or rethrow that failure.
+   * The next emit() or update() starts a fresh response.
    *
    * Closing is idempotent until the next emit or update. Emitting or
    * updating after close starts a new streamed message using the same

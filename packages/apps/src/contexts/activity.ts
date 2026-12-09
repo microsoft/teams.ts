@@ -201,8 +201,8 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
   /**
    * a stream that can emit activity chunks
    *
-   * The first message of the stream goes to the reply chain (thread) where `send` would place a response.
-   * In a chat the stream starts in the thread when the inbound activity is in a thread, and at top level otherwise.
+   * The default stream uses thread placement independently of the app's replyMode.
+   * In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
    * In a channel the stream starts in the reply chain of the inbound message.
    * In a channel, when the service answers HTTP 404, the first message of the stream is created in the inbound conversation instead.
    * Without `channelData.replyChain.id` the stream is not placed in a reply chain.
@@ -489,7 +489,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
           : undefined
       );
     };
-    this.stream = new ContextStreamer(createStream('matchLevel'), createStream);
+    this.stream = new ContextStreamer(createStream('thread'), createStream);
     this.connectionName = value.connectionName;
     this.files = new FilesAccessor(
       this.activity,

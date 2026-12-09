@@ -162,7 +162,7 @@ describe('ActivityContext', () => {
       const placed = { replyChain: { chatOrChannelId: conversationType === 'channel' ? 'channel-id' : 'chat-id', replyChainId: '100' } };
       const match = conversationType === 'channel' || id !== '100' ? placed : undefined;
 
-      expect(mockSender.createStream.mock.calls.map((call) => call[1])).toEqual([match, placed, placed, placed, match]);
+      expect(mockSender.createStream.mock.calls.map((call) => call[1])).toEqual([placed, placed, placed, placed, match]);
       expect(context.stream).toBe(original);
       expect(context.toInterface().stream).toBe(original);
       expect(threaded).not.toBe(matching);
@@ -188,7 +188,7 @@ describe('ActivityContext', () => {
         .withConversation({ id: 'opaque', conversationType: 'personal' })
         .withChannelData({ chat: { id: 'chat-id' }, replyChain: { id } }));
       context.stream.create();
-      expect(mockSender.createStream).toHaveBeenLastCalledWith(mockRef, undefined);
+      expect(mockSender.createStream.mock.calls.map((call) => call[1])).toEqual([undefined, undefined]);
     });
 
     it.each(['reaction', 'card-invoke', 'source-message', 'contextless-invoke'])('reuses existing origin classification for %s', (kind) => {
@@ -209,7 +209,7 @@ describe('ActivityContext', () => {
       context.stream.create();
       const placed = { replyChain: { chatOrChannelId: 'chat-id', replyChainId: '100' } };
       expect(mockSender.createStream.mock.calls.map((call) => call[1]))
-        .toEqual([kind === 'contextless-invoke' ? placed : undefined, placed]);
+        .toEqual([placed, placed]);
     });
   });
 
@@ -734,7 +734,7 @@ describe('ActivityContext', () => {
         });
       });
 
-      it('creates the stream without a reply chain for a top-level message in a chat and in a group chat', () => {
+      it('creates the stream in a thread under an eligible top-level message in a chat and in a group chat', () => {
         for (const conversationType of ['personal', 'groupChat'] as const) {
           const ref = refFor('a:conversation', conversationType);
           mockSender.createStream.mockClear();
@@ -742,13 +742,15 @@ describe('ActivityContext', () => {
             buildInbound({
               conversationType,
               conversationId: 'a:conversation',
-              id: 'root-1',
-              channelData: { chat: { id: chatId }, replyChain: { id: 'root-1' } },
+              id: '100',
+              channelData: { chat: { id: chatId }, replyChain: { id: '100' } },
             }),
             { ref }
           );
 
-          expect(mockSender.createStream).toHaveBeenCalledWith(ref, undefined);
+          expect(mockSender.createStream).toHaveBeenCalledWith(ref, {
+            replyChain: { chatOrChannelId: chatId, replyChainId: '100' },
+          });
         }
       });
 
@@ -1805,7 +1807,7 @@ describe('ActivityContext', () => {
           expect(lastCall()).toEqual([expect.objectContaining({ type: 'typing' }), ref]);
         });
 
-        it('does not start a thread for send, quote, a stream or a plan', async () => {
+        it('keeps send, quote and a standalone plan at top level while the default stream threads', async () => {
           const { activity, ref } = topLevel('groupChat', { type: 'message', id: '100' });
           mockSender.createStream.mockClear();
           (mockApiClient as unknown as { fromServiceUrl: jest.Mock }).fromServiceUrl = jest.fn().mockReturnValue({});
@@ -1818,7 +1820,9 @@ describe('ActivityContext', () => {
             [expect.anything(), ref],
             [expect.anything(), ref],
           ]);
-          expect(mockSender.createStream).toHaveBeenCalledWith(ref, undefined);
+          expect(mockSender.createStream).toHaveBeenCalledWith(ref, {
+            replyChain: { chatOrChannelId: ref.conversation.id, replyChainId: '100' },
+          });
           expect(context.plan().replyChain).toBeUndefined();
         });
 

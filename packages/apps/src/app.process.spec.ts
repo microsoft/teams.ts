@@ -214,6 +214,105 @@ describe('App', () => {
         }
       });
 
+      it.each([
+        ['personal', 'combined'], ['groupChat', 'quote'], ['personal', 'thread'], ['groupChat', undefined],
+      ] as const)('threads the %s default independently of replyMode %s while preserving opt-out and Plan placement', async (conversationType, replyMode) => {
+        await app.stop();
+        app = createTestApp({ activity: { replyMode } });
+        await app.start();
+        const requests = capture();
+        app.on('message', async (ctx) => {
+          ctx.stream.emit('Threaded default');
+          await ctx.plan().complete('Standalone plan');
+          ctx.stream.emit(ctx.plan().completion());
+          const matching = ctx.stream.create({ placement: 'matchLevel' });
+          matching.emit('Match level');
+          await matching.close();
+        });
+        const activity = inbound();
+        const body = { ...activity, conversation: { ...activity.conversation, conversationType } };
+        const processing = app.process({ token, body });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        const defaults = requests.filter(({ payload }) => payload.text === 'Threaded default');
+        expect(defaults.length).toBeGreaterThanOrEqual(2);
+        expect(defaults.every(({ path }) => path === '/v3/conversations/chat/replyChains/100')).toBe(true);
+        expect(defaults[0].payload.type).toBe('typing');
+        const final = defaults.find(({ payload }) => payload.type === 'message');
+        expect(final?.payload.id).toBeDefined();
+        expect(final?.payload.entities).toContainEqual({ type: 'planInfo', planType: 'complete' });
+        expect(defaults.slice(1).every(({ payload }) => payload.id === final?.payload.id)).toBe(true);
+        const matching = requests.filter(({ payload }) => payload.text === 'Match level');
+        expect(matching.map(({ payload }) => payload.type)).toEqual(['typing', 'message']);
+        expect(matching.every(({ path }) => path === '/v3/conversations/flat/activities')).toBe(true);
+        const plan = requests.filter(({ payload }) => payload.text === 'Standalone plan');
+        expect(plan).toHaveLength(1);
+        expect(plan[0].path).toBe('/v3/conversations/flat/activities');
+      });
+
+      it.each((['personal', 'groupChat'] as const).flatMap((scope) =>
+        [400, 403, 404, 429, 500].map((status) => [scope, status] as const)
+      ))('surfaces a failed %s default stream start without fallback (status: %s)', async (conversationType, status) => {
+        const message = 'Reply chain not supported in this conversation';
+        let original: AxiosError | undefined;
+        const requests = capture(({ path, payload }, config) => {
+          if (path === '/v3/conversations/chat/replyChains/100' && !payload.id) {
+            original = new AxiosError(message, 'REJECTED', config, { path }, {
+              config, status, statusText: 'Rejected', headers: {},
+              data: { error: { message } },
+            });
+            throw original;
+          }
+        });
+        const errors = jest.fn<void, [IErrorEvent]>();
+        const sent = jest.fn();
+        app.event('error', errors);
+        app.event('activity.sent', sent);
+        app.on('message', (ctx) => { ctx.stream.emit('Rejected default'); });
+        const activity = inbound();
+        const body = { ...activity, conversation: { ...activity.conversation, conversationType } };
+        const start = Date.now();
+        const processing = app.process({ token, body });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(500);
+        const terminal = status === 400 || status === 403;
+        expect(Date.now() - start).toBeLessThan(20000);
+        expect(requests).toHaveLength(terminal ? 1 : 10);
+        expect(requests[0].path).toBe('/v3/conversations/chat/replyChains/100');
+        expect(requests[0].payload.type).toBe('typing');
+        expect(requests[0].payload.id).toBeUndefined();
+        expect(requests.every(({ path, payload }) =>
+          path === requests[0].path && payload.type === 'typing' && payload.id === undefined
+        )).toBe(true);
+        expect(sent).not.toHaveBeenCalled();
+        expect(errors).toHaveBeenCalledTimes(1);
+        if (terminal) expect(errors.mock.calls[0][0].error).toBeInstanceOf(TerminalStreamError);
+        else expect(errors.mock.calls[0][0].error).toBe(original);
+        expect(errors.mock.calls[0][0].error.message).toBe(message);
+      });
+
+      it('finishes the default response when its close-time start recovers', async () => {
+        let starts = 0;
+        const requests = capture(({ payload, path }, config) => {
+          if (!payload.id && ++starts <= 5) {
+            throw new AxiosError('Unavailable', 'REJECTED', config, { path }, {
+              config, status: 500, statusText: 'Unavailable', headers: {},
+              data: { error: { message: 'Unavailable' } },
+            });
+          }
+        });
+        const errors = jest.fn();
+        app.event('error', errors);
+        app.on('message', (ctx) => { ctx.stream.emit('Recovered answer'); });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        expect(errors).not.toHaveBeenCalled();
+        expect(requests).toHaveLength(7);
+        expect(requests.every(({ path }) => path === '/v3/conversations/chat/replyChains/100')).toBe(true);
+        expect(requests[6].payload).toMatchObject({ type: 'message', text: 'Recovered answer' });
+      });
+
       it('closes the default without finalizing or reporting unclosed children', async () => {
         const requests = capture(({ payload }, config) => {
           if (payload.text === 'Rejected child') {
@@ -423,13 +522,15 @@ describe('App', () => {
         expect((await processing).map(({ status }) => status)).toEqual([200, 200]);
         expect(requests).toHaveLength(8);
         for (const id of ['100', '200']) {
-          const child = requests.filter(({ path }) => path.endsWith(`/replyChains/${id}`));
+          const thread = requests.filter(({ path }) => path.endsWith(`/replyChains/${id}`));
+          expect(thread).toHaveLength(4);
+          const child = thread.filter(({ payload }) => payload.text === `Child ${id}`);
           expect(child).toHaveLength(2);
-          expect(child.every(({ payload }) => payload.text === `Child ${id}`)).toBe(true);
           expect(child[1].payload.id).toBeDefined();
-          const defaults = requests.filter(({ payload }) => payload.text === `Default ${id}`);
+          const defaults = thread.filter(({ payload }) => payload.text === `Default ${id}`);
           expect(defaults).toHaveLength(2);
-          expect(defaults.every(({ path }) => path.endsWith('/flat/activities'))).toBe(true);
+          expect(defaults[1].payload.id).toBeDefined();
+          expect(defaults[1].payload.id).not.toBe(child[1].payload.id);
         }
       });
     });
@@ -2330,6 +2431,7 @@ describe('App', () => {
             options: undefined,
             streamReplyChain: undefined,
           };
+          const defaultThread = { ...notPlaced, streamReplyChain: placed.streamReplyChain };
 
           const message = (channelData: Record<string, unknown>, fields: Record<string, unknown> = {}) =>
             rawInbound({ type: 'message', id: '105', text: 'hi', channelData: chatData('100', channelData), ...fields });
@@ -2341,19 +2443,19 @@ describe('App', () => {
           it.each([
             ['a message without source', 'message', message({}), placed],
             ['a message with source null', 'message', message({ source: null }), placed],
-            ['a message on the root with source null', 'message', message({ source: null }, { id: '100' }), notPlaced],
+            ['a message on the root with source null', 'message', message({ source: null }, { id: '100' }), defaultThread],
             ['a message with an empty source and a replyToId on the root', 'message', message({ source: {} }, { replyToId: '100' }), placed],
             ['a message with an empty source and a replyToId in the thread', 'message', message({ source: {} }, { replyToId: '105' }), placed],
             ['a message with a source without a name and a replyToId on the root', 'message', message({ source: { foo: 1 } }, { replyToId: '100' }), placed],
             ['a message with a source with an empty name and a replyToId on the root', 'message', message({ source: { name: '' } }, { replyToId: '100' }), placed],
-            ['a message on the root with an empty source and a replyToId in the thread', 'message', message({ source: {} }, { id: '100', replyToId: '105' }), notPlaced],
+            ['a message on the root with an empty source and a replyToId in the thread', 'message', message({ source: {} }, { id: '100', replyToId: '105' }), defaultThread],
             ['a message with a blank chat id', 'message', message({ chat: { id: ' ' } }), notPlaced],
             ['a message with a blank reply chain id', 'message', message({ replyChain: { id: '  ' } }), notPlaced],
             [
               'a card message on the root',
               'message',
               message({ source: { name: 'message' } }, { replyToId: '100' }),
-              notPlaced,
+              defaultThread,
             ],
             [
               'a card message in the thread',
@@ -2371,11 +2473,11 @@ describe('App', () => {
             ['an invoke with replyToId null', 'message.ext.submit', invoke({ replyToId: null, value: { commandId: 'x' } }), placed],
             ['an invoke with an empty replyToId', 'message.ext.submit', invoke({ replyToId: '', value: { commandId: 'x' } }), notPlaced],
             ['a message action with a null payload id in the thread', 'message.ext.submit', messageAction({ id: null }, { replyToId: '105' }), placed],
-            ['a message action with a null payload id on the root', 'message.ext.submit', messageAction({ id: null }, { replyToId: '100' }), notPlaced],
+            ['a message action with a null payload id on the root', 'message.ext.submit', messageAction({ id: null }, { replyToId: '100' }), defaultThread],
             ['a message action with an empty payload id', 'message.ext.submit', messageAction({ id: '' }, { replyToId: '105' }), notPlaced],
             ['a message action on a message in the thread', 'message.ext.submit', messageAction({ id: '105' }), placed],
-            ['a message action on the root message', 'message.ext.submit', messageAction({ id: '100' }), notPlaced],
-            ['a message action with a numeric payload id', 'message.ext.submit', messageAction({ id: 100 }, { replyToId: '100' }), notPlaced],
+            ['a message action on the root message', 'message.ext.submit', messageAction({ id: '100' }), defaultThread],
+            ['a message action with a numeric payload id', 'message.ext.submit', messageAction({ id: 100 }, { replyToId: '100' }), defaultThread],
           ])('sends and starts the stream for %s', async (_name, event, body, expected) => {
             expect(await placementFor(event, body)).toEqual(expected);
           });
@@ -2399,6 +2501,7 @@ describe('App', () => {
             options: { replyChainId: rootId },
             streamReplyChain: { chatOrChannelId: chatId, replyChainId: rootId },
           });
+          const defaultThread = (rootId: string) => ({ ...flat, streamReplyChain: placedIn(rootId).streamReplyChain });
 
           const compose = { source: { name: 'compose' } };
           const fromMessage = { source: { name: 'message' } };
@@ -2442,14 +2545,14 @@ describe('App', () => {
                 channelData: chatData(rootId, compose),
               });
 
-            expect(await placementFor(event, body('1793229507815', '1793229507815'))).toEqual(flat);
+            expect(await placementFor(event, body('1793229507815', '1793229507815'))).toEqual(defaultThread('1793229507815'));
 
             jest.restoreAllMocks();
             expect(await placementFor(event, body('1793229764819', '1793229504226'))).toEqual(placedIn('1793229504226'));
           });
 
           it.each([
-            ['an L1 message', '1793230315283', '1793230315283', flat],
+            ['an L1 message', '1793230315283', '1793230315283', defaultThread('1793230315283')],
             ['a message in a thread', '1793230387232', '1793230314269', placedIn('1793230314269')],
           ])('places feedback on %s', async (_name, messageId, rootId, expected) => {
             const result = await placementFor(
@@ -2484,7 +2587,7 @@ describe('App', () => {
             expect(await placementFor('message.ext.submit', body('105'))).toEqual(placedIn('100'));
 
             jest.restoreAllMocks();
-            expect(await placementFor('message.ext.submit', body('100'))).toEqual(flat);
+            expect(await placementFor('message.ext.submit', body('100'))).toEqual(defaultThread('100'));
           });
 
           it('places a card invoke in a group chat by the shape of the payload', async () => {
@@ -2523,9 +2626,9 @@ describe('App', () => {
           });
 
           it.each([
-            ['an L1 card', '1793229507815', '1793229507815', flat],
+            ['an L1 card', '1793229507815', '1793229507815', defaultThread('1793229507815')],
             ['a card in a thread', '1793229764819', '1793229504226', placedIn('1793229504226')],
-          ])('starts the stream of a card invoke handler on %s by the same rule as send', async (_name, cardId, rootId, expected) => {
+          ])('starts the default stream of a card invoke handler on %s in its origin thread', async (_name, cardId, rootId, expected) => {
             const createStream = jest.spyOn(ActivitySender.prototype, 'createStream');
             jest.spyOn(ActivitySender.prototype, 'send').mockImplementation(async (activity) => ({ id: 'sent-1', ...activity }) as any);
             app.on('card.action' as any, async () => ({
