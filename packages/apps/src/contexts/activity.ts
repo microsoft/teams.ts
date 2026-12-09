@@ -25,7 +25,7 @@ import { IFilesAccessor } from '../files/types';
 import { OAuthSignInOptions, startOAuthSignIn } from '../oauth';
 import { Plan } from '../plan';
 import { TurnStateContainer } from '../state';
-import { IStreamer, ReplyMode, ReplyOptions } from '../types';
+import { IContextStreamer, IStreamer, ReplyMode, ReplyOptions, StreamPlacement } from '../types';
 import { IActivitySender } from '../types/plugin/sender';
 
 /**
@@ -206,8 +206,11 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
    * In a channel the stream starts in the reply chain of the inbound message.
    * In a channel, when the service answers HTTP 404, the first message of the stream is created in the inbound conversation instead.
    * Without `channelData.replyChain.id` the stream is not placed in a reply chain.
+   * `create()` returns an independent stream with its own placement, defaulting to `thread`.
+   * Created streams are caller-managed and are not automatically closed when the handler returns.
+   * The default stream's methods, getters, and public events do not include created streams.
    */
-  stream: IStreamer;
+  stream: IContextStreamer;
 
   /**
    * the uploaded files on the current inbound activity, i.e. `contentType: file.download.info` subset of `activity.attachments`, plus images pasted inline, mapped to `IncomingFile`. See {@link IFilesAccessor}.
@@ -401,7 +404,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
    */
   storage!: IStorage;
   state?: TurnStateContainer;
-  stream!: IStreamer;
+  stream!: IContextStreamer;
   files!: IFilesAccessor;
   isSignedIn?: boolean;
   connectionName: string;
@@ -477,21 +480,16 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
     this.getOAuthConnectionStatus = getOAuthConnectionStatus;
     this.replyMode = replyMode;
     this.next = next;
-    const createStream = (): IStreamer => {
-      const placement = this.getInboundReplyChainPlacement();
+    const createStream = (placement: StreamPlacement): IStreamer => {
+      const resolved = this.getInboundReplyChainPlacement({ useOriginAsRoot: placement === 'thread' });
       return activitySender.createStream(
         value.ref,
-        placement
-          ? {
-              replyChain: {
-                chatOrChannelId: placement.chatOrChannelId,
-                replyChainId: placement.replyChainId,
-              },
-            }
+        resolved
+          ? { replyChain: { chatOrChannelId: resolved.chatOrChannelId, replyChainId: resolved.replyChainId } }
           : undefined
       );
     };
-    this.stream = new ContextStreamer(createStream());
+    this.stream = new ContextStreamer(createStream('matchLevel'), createStream);
     this.connectionName = value.connectionName;
     this.files = new FilesAccessor(
       this.activity,

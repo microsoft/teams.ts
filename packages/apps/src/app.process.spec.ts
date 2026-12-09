@@ -2,7 +2,7 @@ import { context, propagation, ROOT_CONTEXT } from '@opentelemetry/api';
 import type { Baggage, Context, ContextManager, Span, Tracer } from '@opentelemetry/api';
 import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 
-import { ActivityParams, AgenticIdentity, ConversationClient, IMessageActivity, InvokeResponse, ISignInFailureInvokeActivity, ITaskFetchInvokeActivity, IToken, MessageActivity, SentActivity, TaskModuleResponse, TokenStatus } from '@microsoft/teams.api';
+import { ActivityParams, AgenticIdentity, ConversationClient, IMessageActivity, IMessageActivityInput, ITypingActivityInput, InvokeResponse, ISignInFailureInvokeActivity, ITaskFetchInvokeActivity, IToken, MessageActivity, SentActivity, TaskModuleResponse, TokenStatus } from '@microsoft/teams.api';
 import { Client as HttpClient, IStorage } from '@microsoft/teams.common';
 
 import { ActivitySender } from './activity-sender';
@@ -25,7 +25,7 @@ import { FileCredentialError } from './files/errors';
 import { Plan } from './plan';
 import { TurnStateContainer } from './state';
 import { createTestApp } from './test-utils';
-import { IPlugin, PlanConflictStreamError, StreamNotAllowedError, TerminalStreamError } from './types';
+import { IPlugin, IStreamer, PlanConflictStreamError, StreamNotAllowedError, TerminalStreamError } from './types';
 import { Plugin } from './types/plugin/decorators';
 
 jest.mock('./diagnostics/helpers', () => ({
@@ -143,6 +143,297 @@ describe('App', () => {
   });
 
   describe('process', () => {
+    describe('created streams', () => {
+      type Request = { path: string; payload: IMessageActivityInput | ITypingActivityInput };
+      beforeEach(() => jest.useFakeTimers());
+      afterEach(() => jest.useRealTimers());
+
+      const inbound = (id = '100', text = 'hello') => new MessageActivity(text).withId(id)
+        .withFrom({ id: 'user', role: 'user' })
+        .withConversation({ id: 'flat', conversationType: 'personal' })
+        .withChannelData({ chat: { id: 'chat' }, replyChain: { id } }).toInterface();
+
+      function capture(onRequest?: (request: Request, config: InternalAxiosRequestConfig) => void | Promise<void>) {
+        const requests: Request[] = [];
+        let nextId = 0;
+        jest.spyOn(app.tokenProvider, 'getAppToken').mockResolvedValue(token);
+        jest.replaceProperty(axios.defaults, 'adapter', async (config: InternalAxiosRequestConfig) => {
+          const request: Request = { path: new URL(config.url ?? '').pathname, payload: JSON.parse(config.data) };
+          requests.push(request);
+          await onRequest?.(request, config);
+          return {
+            config, headers: {}, statusText: '',
+            status: request.payload.id ? 202 : 201,
+            data: request.payload.id ? '' : { id: `stream-${++nextId}` },
+          };
+        });
+        return requests;
+      }
+
+      it.each([
+        ['combined', false], ['quote', true], ['thread', false], [undefined, true],
+      ] as const)('keeps streams independent of replyMode %s (sequential: %s)', async (replyMode, sequential) => {
+        await app.stop();
+        app = createTestApp({ activity: { replyMode } });
+        await app.start();
+        const requests = capture();
+        const sent = jest.fn<void, [IActivitySentEvent]>();
+        const defaults = jest.fn();
+        const childClose = jest.fn();
+        app.event('activity.sent', sent);
+        app.on('message', async (ctx) => {
+          ctx.stream.events.on('chunk', defaults);
+          ctx.stream.events.on('close', defaults);
+          ctx.stream.create();
+          await ctx.plan().complete('Standalone plan');
+          const threaded = ctx.stream.create();
+          const matching = ctx.stream.create({ placement: 'matchLevel' });
+          threaded.events.on('close', childClose);
+          threaded.emit(ctx.plan().completion().withText('Threaded'));
+          if (sequential) await threaded.close();
+          matching.emit('Match level');
+          if (sequential) await matching.close();
+          else await Promise.all([threaded.close(), matching.close()]);
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        const streamRequests = requests.filter(({ payload }) => payload.entities?.some((entity) => entity.type === 'streaminfo'));
+        expect(streamRequests).toHaveLength(4);
+        expect(streamRequests.filter(({ path }) => path.endsWith('/replyChains/100'))).toHaveLength(2);
+        expect(streamRequests.filter(({ path }) => path.endsWith('/flat/activities'))).toHaveLength(2);
+        const final = streamRequests.find(({ payload }) => payload.type === 'message' && payload.text === 'Threaded');
+        expect(final?.path).toBe('/v3/conversations/chat/replyChains/100');
+        expect(final?.payload.entities).toContainEqual({ type: 'planInfo', planType: 'complete' });
+        expect(requests.find(({ payload }) => payload.text === 'Standalone plan')?.path).toBe('/v3/conversations/flat/activities');
+        expect(defaults).not.toHaveBeenCalled();
+        expect(childClose).toHaveBeenCalledTimes(1);
+        expect(sent).toHaveBeenCalledTimes(5);
+        for (const text of ['Threaded', 'Match level']) {
+          expect(sent.mock.calls.filter(([event]) => event.activity.text === text)).toHaveLength(2);
+        }
+      });
+
+      it('closes the default without finalizing or reporting unclosed children', async () => {
+        const requests = capture(({ payload }, config) => {
+          if (payload.text === 'Rejected child') {
+            throw new AxiosError('Forbidden', '403', config, undefined, {
+              config, status: 403, statusText: 'Forbidden', headers: {},
+              data: { error: { message: 'Rejected child' } },
+            });
+          }
+        });
+        const errors = jest.fn();
+        app.event('error', errors);
+        app.on('message', (ctx) => {
+          ctx.stream.emit('Default');
+          ctx.stream.create().emit('Unclosed child');
+          ctx.stream.create().emit('Rejected child');
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        expect(errors).not.toHaveBeenCalled();
+        expect(requests.filter(({ payload }) => payload.text === 'Default').map(({ payload }) => payload.type))
+          .toEqual(['typing', 'message']);
+        for (const text of ['Unclosed child', 'Rejected child']) {
+          expect(requests.filter(({ payload }) => payload.text === text).map(({ payload }) => payload.type))
+            .toEqual(['typing']);
+        }
+      });
+
+      it.each(['created', 'default'] as const)('preserves %s stream ownership after a caught ordinary final failure', async (kind) => {
+        const requests = capture(({ payload }, config) => {
+          if (payload.type === 'message' && payload.text === 'Rejected final') {
+            throw new AxiosError('Forbidden', '403', config, undefined, {
+              config, status: 403, statusText: 'Forbidden', headers: {},
+              data: { error: { message: 'Rejected final' } },
+            });
+          }
+        });
+        const errors = jest.fn();
+        let caught: unknown;
+        app.event('error', errors);
+        app.on('message', async (ctx) => {
+          if (kind === 'created') ctx.stream.emit('Default');
+          const stream = kind === 'created' ? ctx.stream.create() : ctx.stream;
+          stream.emit('Rejected final');
+          try {
+            await stream.close();
+          } catch (error) {
+            caught = error;
+          }
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(kind === 'created' ? 200 : 500);
+        expect(caught).toBeInstanceOf(TerminalStreamError);
+        expect(caught).toHaveProperty('message', 'Rejected final');
+        expect(errors).toHaveBeenCalledTimes(kind === 'created' ? 0 : 1);
+        expect(requests.filter(({ payload }) => payload.text === 'Rejected final').map(({ payload }) => payload.type))
+          .toEqual(kind === 'created' ? ['typing', 'message'] : ['typing', 'message', 'message']);
+        if (kind === 'created') {
+          expect(requests.filter(({ payload }) => payload.text === 'Default').map(({ payload }) => payload.type))
+            .toEqual(['typing', 'message']);
+        }
+      });
+
+      it('reports an uncaught awaited child close failure through the handler error path', async () => {
+        const requests = capture(({ payload }, config) => {
+          if (payload.text === 'Rejected child') {
+            throw new AxiosError('Forbidden', '403', config, undefined, {
+              config, status: 403, statusText: 'Forbidden', headers: {},
+              data: { error: { message: 'Rejected child' } },
+            });
+          }
+        });
+        const errors = jest.fn<void, [IErrorEvent]>();
+        let caught: unknown;
+        app.event('error', errors);
+        app.on('message', async (ctx) => {
+          ctx.stream.emit('Unfinalized default');
+          const child = ctx.stream.create();
+          child.emit('Rejected child');
+          try {
+            await child.close();
+          } catch (error) {
+            caught = error;
+            throw error;
+          }
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(500);
+        expect(caught).toBeInstanceOf(TerminalStreamError);
+        expect(errors).toHaveBeenCalledTimes(1);
+        expect(errors.mock.calls[0][0].error).toBe(caught);
+        expect(requests).toHaveLength(2);
+        expect(requests.every(({ payload }) => payload.type === 'typing')).toBe(true);
+      });
+
+      it.each([false, true])('does not replay a handled child rejection (reused: %s)', async (reuse) => {
+        const requests = capture(({ payload }, config) => {
+          if (payload.text === 'Rejected') {
+            throw new AxiosError('Forbidden', '403', config, undefined, {
+              config, status: 403, statusText: 'Forbidden', headers: {},
+              data: { error: { message: 'Rejected' } },
+            });
+          }
+        });
+        const errors = jest.fn();
+        let caught: unknown;
+        app.event('error', errors);
+        app.on('message', async (ctx) => {
+          const child = ctx.stream.create();
+          child.emit('Rejected');
+          try {
+            await child.close();
+          } catch (error) {
+            caught = error;
+          }
+          if (reuse) {
+            child.emit('Recovered');
+            await child.close();
+          }
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        expect(caught).toBeInstanceOf(TerminalStreamError);
+        expect(errors).not.toHaveBeenCalled();
+        expect(requests.filter(({ payload }) => payload.text === 'Rejected')).toHaveLength(1);
+        expect(requests.filter(({ payload }) => payload.text === 'Recovered')).toHaveLength(reuse ? 2 : 0);
+      });
+
+      it('does not close the default or a child when its handler throws', async () => {
+        const original = new Error('Handler failed');
+        const requests = capture();
+        let closeDefault!: jest.SpyInstance;
+        app.on('message', (ctx) => {
+          closeDefault = jest.spyOn(ctx.stream, 'close');
+          ctx.stream.emit('Unfinalized default');
+          ctx.stream.create().emit('Unfinalized');
+          throw original;
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(500);
+        expect(closeDefault).not.toHaveBeenCalled();
+        expect(requests).toHaveLength(2);
+        expect(requests.every(({ payload }) => payload.type === 'typing')).toBe(true);
+      });
+
+      it('keeps the wrapped factory usable after the turn and notifies each child send once', async () => {
+        const requests = capture();
+        const sent = jest.fn<void, [IActivitySentEvent]>();
+        let create!: () => IStreamer;
+        app.event('activity.sent', sent);
+        app.on('message', (ctx) => {
+          create = () => ctx.stream.create();
+          ctx.stream.emit('Default');
+        });
+        const processing = app.process({ token, body: inbound() });
+        await jest.runAllTimersAsync();
+        expect((await processing).status).toBe(200);
+        expect(requests).toHaveLength(2);
+        let child!: IStreamer;
+        expect(() => { child = create(); }).not.toThrow();
+        expect(requests).toHaveLength(2);
+        child.emit('After turn');
+        const closing = child.close();
+        await jest.runAllTimersAsync();
+        await closing;
+        const childRequests = requests.filter(({ payload }) => payload.text === 'After turn');
+        expect(childRequests.map(({ payload }) => payload.type)).toEqual(['typing', 'message']);
+        expect(childRequests.every(({ path }) => path.endsWith('/replyChains/100'))).toBe(true);
+        expect(sent.mock.calls.map(([event]) => event.activity.text))
+          .toEqual(['Default', 'Default', 'After turn', 'After turn']);
+      });
+
+      it('keeps overlapping turns in one conversation isolated and preserves default placement', async () => {
+        const requests = capture();
+        let secondReady!: () => void;
+        const bothStarted = new Promise<void>((resolve) => { secondReady = resolve; });
+        let releaseSecond!: () => void;
+        const secondHandler = new Promise<void>((resolve) => { releaseSecond = resolve; });
+        app.on('message', async (ctx) => {
+          ctx.stream.emit(`Default ${ctx.activity.id}`);
+          const child = ctx.stream.create();
+          child.emit(`Child ${ctx.activity.id}`);
+          if (ctx.activity.id === '200') {
+            secondReady();
+            await secondHandler;
+          } else {
+            await bothStarted;
+          }
+          await child.close();
+        });
+        const turns = [
+          app.process({ token, body: inbound('100') }),
+          app.process({ token, body: inbound('200') }),
+        ];
+        const processing = Promise.all(turns);
+        await jest.runAllTimersAsync();
+        expect((await turns[0]).status).toBe(200);
+        const heldOpen = requests.filter(({ payload }) => payload.text?.endsWith('200'));
+        expect(heldOpen).toHaveLength(2);
+        expect(heldOpen.every(({ payload }) => payload.type === 'typing')).toBe(true);
+        releaseSecond();
+        await jest.runAllTimersAsync();
+        expect((await processing).map(({ status }) => status)).toEqual([200, 200]);
+        expect(requests).toHaveLength(8);
+        for (const id of ['100', '200']) {
+          const child = requests.filter(({ path }) => path.endsWith(`/replyChains/${id}`));
+          expect(child).toHaveLength(2);
+          expect(child.every(({ payload }) => payload.text === `Child ${id}`)).toBe(true);
+          expect(child[1].payload.id).toBeDefined();
+          const defaults = requests.filter(({ payload }) => payload.text === `Default ${id}`);
+          expect(defaults).toHaveLength(2);
+          expect(defaults.every(({ path }) => path.endsWith('/flat/activities'))).toBe(true);
+        }
+      });
+    });
+
     it.each([false, true])('surfaces first stream rejection without replaying a handled close (handled: %s)', async (handled) => {
       jest.useFakeTimers();
       try {

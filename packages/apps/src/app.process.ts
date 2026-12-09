@@ -367,6 +367,12 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
         });
       };
       subscribeToStream(context.stream);
+      const createStream = context.stream.create.bind(context.stream);
+      context.stream.create = (options) => {
+        const stream = createStream(options);
+        subscribeToStream(stream);
+        return stream;
+      };
 
       const response = await this.executeTurnLifecycle(
         context,
