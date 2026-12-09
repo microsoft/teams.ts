@@ -30,15 +30,21 @@ const STREAM_MESSAGES = [
 
 const FIRST_STREAM_MESSAGES = [
   '[stream 1] Starting the first streamed response. ',
-  '[stream 1] This is using the default ctx.stream instance. ',
-  '[stream 1] Next the handler will close the current streamed message.',
+  '[stream 1] Created streams use thread placement by default. ',
+  '[stream 1] The handler explicitly closes this stream before starting the next one.',
 ];
 
 const SECOND_STREAM_MESSAGES = [
-  '[stream 2] Reusing ctx.stream after emit reopens the closed stream. ',
+  '[stream 2] This independent stream uses matchLevel placement. ',
   '[stream 2] This should render after stream 1\'s final Adaptive Card message. ',
-  '[stream 2] The app processor will close this stream when the handler returns.',
+  '[stream 2] The handler explicitly closes this stream too.',
 ];
+
+const PLACEMENT_STREAM_MESSAGES = [
+  'first part. ',
+];
+
+const STREAM_FINAL_MESSAGE = 'Final part.';
 
 const EXTENDED_MARKDOWN_MESSAGES = [
   '**Extended markdown stream** — rendering features plain markdown can\'t:\n\n',
@@ -66,9 +72,13 @@ function shouldSendSimpleCard(text?: string): boolean {
   return normalize(text).includes('simple card');
 }
 
-function createSimpleCard(): AdaptiveCard {
+function shouldRunConcurrentStreams(text?: string): boolean {
+  return normalize(text).includes('concurrent streams');
+}
+
+function createSimpleCard(title = 'Simple Adaptive Card'): AdaptiveCard {
   return new AdaptiveCard(
-    new TextBlock('Simple Adaptive Card', { weight: 'Bolder', size: 'Large', wrap: true }),
+    new TextBlock(title, { weight: 'Bolder', size: 'Large', wrap: true }),
     new TextBlock('If you can see this card, basic Adaptive Card delivery is working.', { wrap: true })
   );
 }
@@ -83,36 +93,60 @@ app.on('message', async ({ activity, stream, send, log }) => {
     return;
   }
 
-  // Emit an Adaptive Card as the first stream's final message, finalize it with
-  // close(), then reuse the same ctx.stream instance for a second streamed response.
+  if (shouldRunConcurrentStreams(activity.text)) {
+    const matching = stream.create({ placement: 'matchLevel' });
+    stream.update('Default stream: preparing a response...');
+    matching.update('Match-level child: preparing a response...');
+
+    for (const message of PLACEMENT_STREAM_MESSAGES) {
+      await sleep(1000);
+      stream.emit(`Default stream: ${message}`);
+      matching.emit(`Match-level child: ${message}`);
+    }
+
+    await sleep(1000);
+    stream.emit(
+      new MessageActivityInput(STREAM_FINAL_MESSAGE).addCard('adaptive', createSimpleCard('Default stream card'))
+    );
+    matching.emit(
+      new MessageActivityInput(STREAM_FINAL_MESSAGE).addCard('adaptive', createSimpleCard('Match-level child card'))
+    );
+    await Promise.all([stream.close(), matching.close()]);
+    return;
+  }
+
+  // Created streams have independent placement and require an explicit close.
   if (shouldRunMultiStream(activity.text)) {
-    stream.update('Starting stream 1...');
+    const first = stream.create();
+    first.update('Starting stream 1...');
     await sleep(1000);
 
     for (const message of FIRST_STREAM_MESSAGES) {
       await sleep(500);
-      stream.emit(message);
+      first.emit(message);
     }
 
-    stream.emit(
+    first.emit(
       new MessageActivityInput('Adaptive Card emitted as part of stream 1.').addCard(
         'adaptive',
         createSimpleCard()
       )
     );
-    const sentMessage = await stream.close();
+    const sentMessage = await first.close();
     if (sentMessage) {
       log.info(`Sent stream 1 final message with adaptive card: ${sentMessage.id}`);
     }
     await sleep(2000);
 
-    stream.update('Starting stream 2...');
+    const second = stream.create({ placement: 'matchLevel' });
+    second.update('Starting stream 2...');
     await sleep(1000);
 
     for (const message of SECOND_STREAM_MESSAGES) {
       await sleep(500);
-      stream.emit(message);
+      second.emit(message);
     }
+    await second.close();
     return;
   }
 
@@ -137,7 +171,7 @@ app.on('message', async ({ activity, stream, send, log }) => {
   }
 
   stream.emit(
-    new MessageActivityInput().withSuggestedActions({
+    new MessageActivityInput().addCard('adaptive', createSimpleCard()).withSuggestedActions({
       to: [activity.from.id],
       actions: [
         { type: 'imBack', title: 'Run again', value: 'Run again' },
