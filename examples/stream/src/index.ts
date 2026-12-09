@@ -36,7 +36,7 @@ const FIRST_STREAM_MESSAGES = [
 
 const SECOND_STREAM_MESSAGES = [
   '[stream 2] This independent stream uses matchLevel placement. ',
-  '[stream 2] This should render after stream 1\'s final Adaptive Card message. ',
+  '[stream 2] In a chat this stays at the user\'s level; in a channel both streams stay in the post\'s thread. ',
   '[stream 2] The handler explicitly closes this stream too.',
 ];
 
@@ -111,6 +111,9 @@ app.on('message', async ({ activity, stream, send, log }) => {
     matching.emit(
       new MessageActivityInput(STREAM_FINAL_MESSAGE).addCard('adaptive', createSimpleCard('Match-level child card'))
     );
+    // Both responses finish before the demo returns; the default would also close automatically on normal return.
+    // Created streams require explicit close.
+    // The service can throttle streams that send or finish simultaneously in the same conversation.
     await Promise.all([stream.close(), matching.close()]);
     return;
   }

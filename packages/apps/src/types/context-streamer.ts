@@ -32,9 +32,10 @@ export interface IContextStreamer extends IStreamer {
    * Placement defaults to `thread` and does not read the app's replyMode.
    * Created streams are caller-managed and are not automatically closed when the handler returns.
    * Await the created stream's close() to finalize its response and surface close failures.
+   * A started response that is not closed is left to the Teams service's streaming timeout.
    * Each stream retains its own public events; successful sends also notify the app's outgoing activity listeners.
    *
-   * @throws TypeError if the supplied placement is unsupported.
+   * @throws TypeError if options is not an object (except null or undefined), or the supplied placement is unsupported.
    * @experimental This API is in preview and may change in the future. Diagnostic: ExperimentalTeamsThreading
    */
   create(options?: CreateStreamOptions): IStreamer;
