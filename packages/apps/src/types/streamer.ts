@@ -24,8 +24,9 @@ export class StreamCancelledError extends Error {
  * Base class for terminal streaming errors that should not be retried.
  */
 export class TerminalStreamError extends Error {
-  constructor(message?: string) {
-    super(message ?? 'terminal stream error');
+  /** @param options Standard error options, including the original error as cause. */
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message ?? 'terminal stream error', options);
     this.name = 'TerminalStreamError';
   }
 }
@@ -37,8 +38,9 @@ export class TerminalStreamError extends Error {
  * explicitly through Plan.complete() rather than retrying the same stream close.
  */
 export class StreamTimedOutError extends TerminalStreamError {
-  constructor(message?: string) {
-    super(message ?? 'stream timed out');
+  /** @param options Standard error options, including the original error as cause. */
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message ?? 'stream timed out', options);
     this.name = 'StreamTimedOutError';
   }
 }
@@ -47,8 +49,9 @@ export class StreamTimedOutError extends TerminalStreamError {
  * Raised when streaming is not allowed for this user or bot.
  */
 export class StreamNotAllowedError extends TerminalStreamError {
-  constructor(message?: string) {
-    super(message ?? 'stream not allowed');
+  /** @param options Standard error options, including the original error as cause. */
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message ?? 'stream not allowed', options);
     this.name = 'StreamNotAllowedError';
   }
 }

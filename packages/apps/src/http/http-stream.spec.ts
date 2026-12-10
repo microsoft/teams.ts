@@ -217,6 +217,11 @@ describe('HttpStream', () => {
         : expect(closing).rejects.toBe(rejection);
       await jest.runAllTimersAsync();
       await assertion;
+      if (status === 400 || status === 403) {
+        await closing.catch((error: TerminalStreamError) => {
+          expect(error.cause).toBe(rejection);
+        });
+      }
 
       expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(status === 404 ? 6 : 2);
       expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
@@ -489,6 +494,7 @@ describe('HttpStream', () => {
     if (status === 400) {
       expect(failed).toBeInstanceOf(TerminalStreamError);
       expect(failed.message).toBe(message);
+      expect(failed.cause).toBe(original);
     } else {
       expect(failed).toBe(original);
     }
@@ -1116,10 +1122,14 @@ describe('HttpStream', () => {
     });
     client.conversations.createActivity.mockRejectedValue(axiosError);
 
-    await expect(stream['sendWithRetry']({ type: 'typing', text: 'hi' })).rejects.toHaveProperty(
+    const sending = stream['sendWithRetry']({ type: 'typing', text: 'hi' });
+    await expect(sending).rejects.toHaveProperty(
       'name',
       expected.name
     );
+    await sending.catch((error: TerminalStreamError) => {
+      expect(error.cause).toBe(axiosError);
+    });
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
     expect(stream.timedOut).toBe(expected === StreamTimedOutError);
     expect(stream.canceled).toBe(false);
@@ -1136,9 +1146,13 @@ describe('HttpStream', () => {
     });
     client.conversations.createActivity.mockRejectedValue(axiosError);
 
-    await expect((stream as any).send({ type: 'typing', text: 'hi' })).rejects.toBeInstanceOf(
+    const sending = stream['send']({ type: 'typing', text: 'hi' });
+    await expect(sending).rejects.toBeInstanceOf(
       TerminalStreamError
     );
+    await sending.catch((error: TerminalStreamError) => {
+      expect(error.cause).toBe(axiosError);
+    });
   });
 
   test('final send timeout updates the original message in place', async () => {

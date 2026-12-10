@@ -589,7 +589,7 @@ export class HttpStream implements IStreamer {
       if (err?.response?.status === 400) {
         const message: string = err.response.data?.error?.message ?? err.message;
         this._logger.warn(`Teams returned a streaming error: ${message}`);
-        throw new TerminalStreamError(message);
+        throw new TerminalStreamError(message, { cause: err });
       }
 
       // Various error codes are used for streaming.
@@ -603,14 +603,14 @@ export class HttpStream implements IStreamer {
           this._logger.warn(
             'The bot failed to complete the streaming process within the time limit of ten minutes from the first informative or content chunk.'
           );
-          throw new StreamTimedOutError(message);
+          throw new StreamTimedOutError(message, { cause: err });
         } else if (normalized.includes('not allowed') && !normalized.includes('completed streamed message')) {
           this._logger.warn('The streaming API isn\'t allowed for the user or bot.');
-          throw new StreamNotAllowedError(message);
+          throw new StreamNotAllowedError(message, { cause: err });
         }
 
         this._logger.warn(`Teams returned a streaming error: ${message}`);
-        throw new TerminalStreamError(message);
+        throw new TerminalStreamError(message, { cause: err });
       }
       throw err;
     }
