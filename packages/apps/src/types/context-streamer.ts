@@ -28,6 +28,13 @@ export type CreateStreamOptions = {
  */
 export interface IContextStreamer extends IStreamer {
   /**
+   * Whether the default stream has timed out: the service reported that ten minutes have elapsed since its first informative or content chunk.
+   * False when the default stream does not report a timeout.
+   * Resets when the next emit or update starts a new stream.
+   */
+  readonly timedOut: boolean;
+
+  /**
    * Create a separate stream without changing the default stream.
    * Placement defaults to `thread` and does not read the app's replyMode.
    * Created streams are caller-managed and are not automatically closed when the handler returns.

@@ -31,6 +31,10 @@ export class ContextStreamer implements IContextStreamer {
     return this.#stream.closed;
   }
 
+  get timedOut(): boolean {
+    return (this.#stream as { timedOut?: unknown }).timedOut === true;
+  }
+
   create(options?: CreateStreamOptions): IStreamer {
     if (options != null && typeof options !== 'object') {
       throw new TypeError('Stream options must be an object.');

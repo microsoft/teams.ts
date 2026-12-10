@@ -42,6 +42,18 @@ describe('ContextStreamer', () => {
     return { stream: new ContextStreamer(transport, createStream), createStream, transport, events, emit, update, clearText, close, result };
   }
 
+  it.each([
+    ['forwards a timed-out default stream', { timedOut: true }, true],
+    ['forwards a default stream that has not timed out', { timedOut: false }, false],
+    ['reports false when the default stream has no timeout state', {}, false],
+  ])('timedOut %s', (_, state, expected) => {
+    const { transport, createStream } = setup();
+    const inner = Object.create(transport);
+    const stream = new ContextStreamer(inner, createStream);
+    Object.assign(inner, state);
+    expect(stream.timedOut).toBe(expected);
+  });
+
   it('delegates operations and live state across finalization and reopening', () => {
     const { stream, emit, update, clearText, result } = setup();
     const { emit: write, update: status, clearText: clear, close: finalize } = stream;

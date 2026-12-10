@@ -86,7 +86,7 @@ describe('HttpStream', () => {
       jest.clearAllTimers();
     });
 
-    test.each(['personal', 'groupChat'])('keeps every %s stream request in the reply chain', async (conversationType) => {
+    test.each(['personal', 'groupChat', 'meeting'])('keeps every %s stream request in the reply chain', async (conversationType) => {
       client.conversations.createReplyChainActivity = jest.fn(async (_c: any, _r: any, activity: any) => ({ ...activity, id: 'stream-1' }));
       mockCreate();
       const stream = new HttpStream(client, {
@@ -156,6 +156,28 @@ describe('HttpStream', () => {
       }
     });
 
+    test.each([
+      ['a missing', undefined],
+      ['a channel', 'channel'],
+    ])('sends only the first request to the reply chain for %s conversation type', async (_, conversationType) => {
+      client.conversations.createReplyChainActivity = jest.fn(async (_c: any, _r: any, activity: any) => ({ ...activity, id: 'stream-1' }));
+      mockCreate();
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType } }, logger, { replyChain });
+
+      stream.emit('one');
+      await jest.advanceTimersByTimeAsync(0);
+      stream.emit('two');
+      await jest.advanceTimersByTimeAsync(600);
+      await stream.close();
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledWith('chat-id', 'root-1', expect.objectContaining({ type: 'typing', text: 'one' }));
+      expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+      expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+        'conversation-id', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'onetwo' })
+      );
+    });
+
     test('keeps a placed stream timeout recovery on the plain message update route', async () => {
       const timeout = Object.assign(new Error('Forbidden'), {
         response: { status: 403, data: { error: { message: 'exceeded streaming time' } } },
@@ -164,7 +186,7 @@ describe('HttpStream', () => {
         .mockResolvedValueOnce({ id: 'stream-1' }).mockRejectedValueOnce(timeout);
       client.conversations.updateActivity.mockResolvedValue({ id: 'stream-1' });
       mockCreate();
-      const stream = new HttpStream(client, ref, logger, { replyChain });
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType: 'groupChat' } }, logger, { replyChain });
       stream.emit('Answer');
       await jest.runAllTimersAsync();
       const closing = stream.close();
@@ -219,7 +241,7 @@ describe('HttpStream', () => {
       client.conversations.createReplyChainActivity = jest.fn()
         .mockRejectedValue(rejection).mockResolvedValueOnce({ id: 'stream-1' });
       mockCreate();
-      const stream = new HttpStream(client, ref, logger, { replyChain: chain });
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType: 'groupChat' } }, logger, { replyChain: chain });
       const onClose = jest.fn();
       stream.events.on('close', onClose);
       stream.emit('Answer');

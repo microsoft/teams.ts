@@ -553,7 +553,7 @@ export class HttpStream implements IStreamer {
   }
 
   /**
-   * Sends every chat-thread stream request, or the first channel stream request, to the reply chain (thread).
+   * Sends every stream request to the reply chain (thread) when the conversation type is present and not `channel`; in a channel, or when the conversation type is missing, sends only the first request.
    * In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number, creates the message in the inbound conversation instead.
    * Any other error is thrown, including a 404 outside a channel.
    */
@@ -601,7 +601,9 @@ export class HttpStream implements IStreamer {
         return { ...payload, ...res };
       }
 
-      if (this.replyChain && (!payload.id || this.ref.conversation?.conversationType !== 'channel')) {
+      // Later requests stay in the reply chain in a chat; a channel or a missing conversation type sends only the first request there.
+      const conversationType = this.ref.conversation?.conversationType;
+      if (this.replyChain && (!payload.id || (!!conversationType && conversationType !== 'channel'))) {
         return await this.createInReplyChain(this.replyChain, payload);
       }
 
