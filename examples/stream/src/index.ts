@@ -40,10 +40,6 @@ const SECOND_STREAM_MESSAGES = [
   '[stream 2] The handler explicitly closes this stream too.',
 ];
 
-const PLACEMENT_STREAM_MESSAGES = [
-  'first part. ',
-];
-
 const STREAM_FINAL_MESSAGE = 'Final part.';
 
 const EXTENDED_MARKDOWN_MESSAGES = [
@@ -98,11 +94,9 @@ app.on('message', async ({ activity, stream, send, log }) => {
     stream.update('Default stream: preparing a response...');
     matching.update('Match-level child: preparing a response...');
 
-    for (const message of PLACEMENT_STREAM_MESSAGES) {
-      await sleep(1000);
-      stream.emit(`Default stream: ${message}`);
-      matching.emit(`Match-level child: ${message}`);
-    }
+    await sleep(1000);
+    stream.emit('Default stream: first part. ');
+    matching.emit('Match-level child: first part. ');
 
     await sleep(1000);
     stream.emit(

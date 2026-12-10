@@ -210,7 +210,6 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
    * If that close fails, the app reports the error and the turn returns HTTP 500.
    * Await `ctx.stream.close()` inside the handler to catch its rejection.
    * Use `create({ placement: 'matchLevel' })` to select an independent stream at the inbound level.
-   * `create()` returns an independent stream with its own placement, defaulting to `thread`.
    * Created streams are caller-managed and are not automatically closed when the handler returns.
    * The default stream's methods, getters, and public events do not include created streams.
    */

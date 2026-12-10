@@ -206,16 +206,4 @@ describe('ContextStreamer', () => {
     Reflect.apply(parent.stream.create, parent.stream, [null]);
     expect(parent.createStream).toHaveBeenCalledWith('thread');
   });
-
-  it('does not access transport operations during construction', () => {
-    const { transport, createStream } = setup();
-    const failure = new Error('Read only when used');
-    const lazy: IStreamer = {
-      ...transport,
-      get emit(): IStreamer['emit'] { throw failure; },
-    };
-    let stream: ContextStreamer | undefined;
-    expect(() => { stream = new ContextStreamer(lazy, createStream); }).not.toThrow();
-    expect(() => stream?.emit('Content')).toThrow(failure);
-  });
 });

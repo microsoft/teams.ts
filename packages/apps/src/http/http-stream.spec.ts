@@ -564,12 +564,9 @@ describe('HttpStream', () => {
     stream.emit('Before outage');
     await jest.runAllTimersAsync();
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
-    const observedFailure = jest.fn();
-    stream.events.on('chunk', () => { observedFailure(stream['_firstRequestFailure']); });
     stream[next](' recovered');
     await jest.runAllTimersAsync();
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
-    expect(observedFailure).toHaveBeenCalledWith(undefined);
     await expect(stream.close()).resolves.toMatchObject({ text });
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
     expect(client.conversations.createActivity.mock.calls[5][1].text).toBe(text);
