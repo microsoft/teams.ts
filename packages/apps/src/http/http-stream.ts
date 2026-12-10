@@ -326,8 +326,19 @@ export class HttpStream implements IStreamer {
    * @param activity ActivityParams to send.
    */
   protected async sendWithRetry(activity: ActivityParams) {
-    this._requestCycles.set(activity, this._requestCycles.get(activity) ?? this._cycle);
-    return promises.retry(() => this.send(activity), {
+    const cycle = this._requestCycles.get(activity) ?? this._cycle;
+    this._requestCycles.set(activity, cycle);
+    let failure: { error: unknown } | undefined;
+    return promises.retry(async () => {
+      // Once the request's cycle is retired or finished, later attempts send nothing and report the last failure.
+      if (failure && cycle !== this._cycle) throw failure.error;
+      try {
+        return await this.send(activity);
+      } catch (error) {
+        failure = { error };
+        throw error;
+      }
+    }, {
       logger: this._logger,
       nonRetryable: [TerminalStreamError, PlanConflictStreamError],
     });

@@ -784,6 +784,28 @@ describe('HttpStream', () => {
     expect(client.conversations.updateActivity).not.toHaveBeenCalled();
   });
 
+  test('a start attempt still in flight when close reports at its deadline is not retried after it fails', async () => {
+    const outage = new Error('down');
+    let failInFlight!: (error: Error) => void;
+    client.conversations.createActivity
+      .mockRejectedValue(outage)
+      .mockRejectedValueOnce(outage).mockRejectedValueOnce(outage).mockRejectedValueOnce(outage)
+      .mockRejectedValueOnce(outage).mockRejectedValueOnce(outage)
+      .mockImplementationOnce(() => new Promise((_, reject) => { failInFlight = reject; }));
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Answer');
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(outage);
+    await jest.advanceTimersByTimeAsync(30100);
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+
+    failInFlight(outage);
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+  });
+
   test('a failed start with a non-cloneable value in an informative update still recovers without an unhandled rejection', async () => {
     mockCreate(5);
     const unhandled = jest.fn();
