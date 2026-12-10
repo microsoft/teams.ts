@@ -104,7 +104,7 @@ export interface IStreamer {
   /**
    * whether the current streamed message has been finalized.
    *
-   * Closing is idempotent until the next emit or update. Emitting or
+   * Calling close() again does nothing until the next emit() or update(). Emitting or
    * updating after close starts a new streamed message using the same
    * stream instance.
    */
@@ -145,12 +145,15 @@ export interface IStreamer {
    * Recognized streaming-timeout responses retain their existing recovery behavior.
    * For other failures, such as network errors or HTTP 404, 429, or 5xx responses, the next emit() or update() tries again with the buffered response.
    * If one of those other failures remains and the response still has no stream ID, close() makes one final start attempt using the configured retry policy.
-   * The 30-second wait deadline still applies while that attempt is pending, without cancelling the in-flight request.
+   * Overlapping close calls share that final start attempt.
    * If that attempt fails, close() throws the latest error.
+   * At the 30-second deadline, close() throws a recorded start failure or otherwise returns undefined, without cancelling the request.
+   * If no failure is recorded by then, close() stops; a failure recorded later is retried by the next emit() or update() with the buffered response.
    * Reporting a failed start discards its buffered content; subsequent closes do not resend or rethrow that failure.
+   * If the start request was still pending when close() reported its failure, a later success is not finalized; that message is left to the service's streaming timeout.
    * The next emit() or update() starts a fresh response.
    *
-   * Closing is idempotent until the next emit or update. Emitting or
+   * Calling close() again does nothing until the next emit() or update(). Emitting or
    * updating after close starts a new streamed message using the same
    * stream instance.
    */

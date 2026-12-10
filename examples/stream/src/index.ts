@@ -114,9 +114,16 @@ app.on('message', async ({ activity, stream, send, log }) => {
     // Both responses finish before the demo returns; the default would also close automatically on normal return.
     // Created streams require explicit close.
     // Finals are spaced because the service can throttle simultaneous finalization in one conversation.
-    await stream.close();
-    await sleep(1000);
-    await matching.close();
+    try {
+      await stream.close();
+    } finally {
+      await sleep(1000);
+      try {
+        await matching.close();
+      } catch (error) {
+        log.error('Failed to close the match-level stream', error);
+      }
+    }
     return;
   }
 
