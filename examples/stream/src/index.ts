@@ -113,7 +113,7 @@ app.on('message', async ({ activity, stream, send, log }) => {
     );
     // Both responses finish before the demo returns; the default would also close automatically on normal return.
     // Created streams require explicit close.
-    // The service can throttle simultaneous updates or finals, so these streams finalize one at a time.
+    // Finals are spaced because the service can throttle simultaneous finalization in one conversation.
     await stream.close();
     await sleep(1000);
     await matching.close();
