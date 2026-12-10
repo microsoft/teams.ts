@@ -186,7 +186,7 @@ export class HttpStream implements IStreamer {
    * HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
    * Recognized streaming-timeout responses retain their existing recovery behavior.
    * For other failures, such as network errors or HTTP 404, 429, or 5xx responses, the next emit() or update() tries again with the buffered response.
-   * If one of those other failures remains and the response still has no stream ID, close() makes one final start attempt using the configured retry policy.
+   * If one of those other failures remains and the response still has no stream ID, close() makes one final start attempt using the retry policy.
    * Overlapping close calls share that final start attempt.
    * If that attempt fails, close() throws the latest error.
    * At the 30-second deadline, close() throws a recorded start failure or otherwise returns undefined, without cancelling the request.
@@ -526,7 +526,6 @@ export class HttpStream implements IStreamer {
 
     let res: SentActivity;
     try {
-      this._requestCycles.set(activity, cycle);
       res = await this.sendWithRetry(activity);
     } catch (err) {
       // A timed-out chunk is swallowed here; close() sends the buffered content as a
