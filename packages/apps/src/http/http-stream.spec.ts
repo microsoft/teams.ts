@@ -680,6 +680,30 @@ describe('HttpStream', () => {
 
   });
 
+  test.each(['emit', 'update'] as const)('close preserves its wait deadline while its recovery start is still pending (start: %s)', async (start) => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream[start]('Response awaiting recovery');
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
+    client.conversations.createActivity.mockReturnValueOnce(new Promise(() => {}));
+
+    let settled = false;
+    const closing = stream.close().finally(() => { settled = true; });
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(settled).toBe(false);
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(settled).toBe(true);
+    await expect(closing).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Timeout while waiting for id and queue to flush'
+    );
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+  });
+
   test('close preserves its wait deadline while the request to start the response is still pending', async () => {
     const stream = new HttpStream(client, ref, logger);
     client.conversations.createActivity.mockReturnValue(new Promise(() => {}));
