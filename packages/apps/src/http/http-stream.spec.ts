@@ -784,6 +784,27 @@ describe('HttpStream', () => {
     expect(client.conversations.updateActivity).not.toHaveBeenCalled();
   });
 
+  test('a failed start with a non-cloneable value in an informative update still recovers without an unhandled rejection', async () => {
+    mockCreate(5);
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const stream = new HttpStream(client, ref, logger);
+      stream.emit({ type: 'typing', text: 'Thinking', channelData: { streamType: 'informative', onRender: () => {} } as any });
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      await jest.runAllTimersAsync();
+      await expect(closing).resolves.toBeUndefined();
+      expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+      expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+        'conversation-id', expect.objectContaining({ type: 'typing', text: 'Thinking' })
+      );
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
   test('close replays the latest drained informative update after failed starts', async () => {
     mockCreate(10);
     const stream = new HttpStream(client, ref, logger);

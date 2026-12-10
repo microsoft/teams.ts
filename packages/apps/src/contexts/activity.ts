@@ -208,7 +208,7 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
    * Without `channelData.replyChain.id` the stream is not placed in a reply chain.
    * The SDK closes the default stream after the handler returns normally.
    * If that close fails, the app reports the error and the turn returns HTTP 500.
-   * Await `ctx.stream.close()` inside the handler to catch its rejection.
+   * Await `ctx.stream.close()` inside the handler to catch a rejected start.
    * Use `create({ placement: 'matchLevel' })` to select an independent stream at the inbound level.
    * Created streams are caller-managed and are not automatically closed when the handler returns.
    * The default stream's methods, getters, and public events do not include created streams.

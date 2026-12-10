@@ -478,7 +478,8 @@ export class HttpStream implements IStreamer {
       if (cycle === this._cycle && !this.id) {
         this._firstRequestFailure = { error: err };
         const latest = informativeUpdates.at(-1);
-        if (latest) this._pendingStart = structuredClone(latest);
+        // Keep only what the close-time replay reads; the update can carry values that cannot be cloned.
+        if (latest) this._pendingStart = { type: 'typing', text: latest.text, textFormat: latest.textFormat, channelData: { streamType: latest.channelData?.streamType } };
       }
       this._logger.error(err, 'flush failed');
     } finally {
