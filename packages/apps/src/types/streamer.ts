@@ -121,7 +121,7 @@ export interface IStreamer {
   emit(activity: IMessageActivityInput | ITypingActivityInput | string): void;
 
   /**
-   * send status updates before emitting (ex. "Thinking...")
+   * send informative updates before emitting (ex. "Thinking...")
    * @param text the status text to send
    * @param textFormat format of `text` (ex. `'extendedmarkdown'`); omit or pass `null`
    * to use the Teams default (`'markdown'`)
