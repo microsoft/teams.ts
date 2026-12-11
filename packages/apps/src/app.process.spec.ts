@@ -205,7 +205,7 @@ describe('App', () => {
         const final = streamRequests.find(({ payload }) => payload.type === 'message' && payload.text === 'Threaded');
         expect(final?.path).toBe('/v3/conversations/chat/replyChains/100');
         expect(final?.payload.entities).toContainEqual({ type: 'planInfo', planType: 'complete' });
-        expect(requests.find(({ payload }) => payload.text === 'Standalone plan')?.path).toBe('/v3/conversations/flat/activities');
+        expect(requests.find(({ payload }) => payload.text === 'Standalone plan')?.path).toBe('/v3/conversations/chat/replyChains/100');
         expect(defaults).not.toHaveBeenCalled();
         expect(childClose).toHaveBeenCalledTimes(1);
         expect(sent).toHaveBeenCalledTimes(5);
@@ -216,7 +216,7 @@ describe('App', () => {
 
       it.each([
         ['personal', 'combined'], ['groupChat', 'quote'], ['personal', 'thread'], ['groupChat', undefined],
-      ] as const)('threads the %s default independently of replyMode %s while preserving opt-out and Plan placement', async (conversationType, replyMode) => {
+      ] as const)('threads the %s default and a standalone Plan completion independently of replyMode %s while preserving opt-out', async (conversationType, replyMode) => {
         await app.stop();
         app = createTestApp({ activity: { replyMode } });
         await app.start();
@@ -247,7 +247,7 @@ describe('App', () => {
         expect(matching.every(({ path }) => path === '/v3/conversations/flat/activities')).toBe(true);
         const plan = requests.filter(({ payload }) => payload.text === 'Standalone plan');
         expect(plan).toHaveLength(1);
-        expect(plan[0].path).toBe('/v3/conversations/flat/activities');
+        expect(plan[0].path).toBe('/v3/conversations/chat/replyChains/100');
       });
 
       it.each((['personal', 'groupChat'] as const).flatMap((scope) =>

@@ -222,8 +222,9 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
 
   /**
    * Get the Plan bound to this inbound activity. Use new Plan(options) for a saved prompt.
-   * In a chat thread, a standalone `complete()` is posted to the reply chain, as `ctx.send` does.
-   * Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+   * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
+   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.
    * Diagnostic: ExperimentalTeamsPlan
@@ -507,15 +508,16 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
 
   /**
    * Get the Plan bound to this inbound activity, scoping its client on first access.
-   * In a chat thread, a standalone `complete()` is posted to the reply chain, as `ctx.send` does.
-   * Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+   * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
+   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.
    * Diagnostic: ExperimentalTeamsPlan
    */
   plan(): Plan {
     if (!this._plan) {
-      const placement = this.getInboundReplyChainPlacement();
+      const placement = this.getInboundReplyChainPlacement({ useOriginAsRoot: true });
       this._plan = new Plan({
         conversationId: this.ref.conversation.id,
         replyToId: this.activity.id,

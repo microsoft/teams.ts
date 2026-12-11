@@ -38,7 +38,7 @@ export type PlanOptions = {
   /**
    * Reply chain (thread) of a chat that the completion is posted to, as for `ctx.send`.
    * `chatOrChannelId` is `channelData.chat.id` and `replyChainId` is `channelData.replyChain.id`.
-   * Omit it when `conversationId` already identifies the thread, as in a channel, or when the prompt is not inside a thread.
+   * Omit it in a channel, where `conversationId` already identifies the thread, or to post the completion at the top level.
    */
   readonly replyChain?: PlanReplyChain;
   /** Runtime-only client, already scoped to the conversation's service URL and caller. */
@@ -53,7 +53,7 @@ export type PlanOptions = {
  * Plans use ordinary create routing, and completion() does not inherit
  * targeting from the originating context.
  *
- * In a chat thread, complete() is posted to the reply chain like `ctx.send`.
+ * When `replyChain` is set, complete() is posted to that reply chain; `ctx.plan()` sets it in a chat thread or under a top-level chat message.
  * Typing updates (start, update, stop, error) are sent to the conversation, as `ctx.send` does for typing activities.
  *
  * @experimental This API is in preview and may change in the future.

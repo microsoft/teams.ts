@@ -1807,7 +1807,7 @@ describe('ActivityContext', () => {
           expect(lastCall()).toEqual([expect.objectContaining({ type: 'typing' }), ref]);
         });
 
-        it('keeps send, quote and a standalone plan at top level while the default stream threads', async () => {
+        it('keeps send and quote at top level while the default stream threads', async () => {
           const { activity, ref } = topLevel('groupChat', { type: 'message', id: '100' });
           mockSender.createStream.mockClear();
           (mockApiClient as unknown as { fromServiceUrl: jest.Mock }).fromServiceUrl = jest.fn().mockReturnValue({});
@@ -1823,7 +1823,34 @@ describe('ActivityContext', () => {
           expect(mockSender.createStream).toHaveBeenCalledWith(ref, {
             replyChain: { chatOrChannelId: ref.conversation.id, replyChainId: '100' },
           });
-          expect(context.plan().replyChain).toBeUndefined();
+        });
+
+        it.each([
+          ['starts a thread for a standalone plan completion', false],
+          ['keeps a standalone plan completion at top level for a targeted message', true],
+        ])('%s while plan updates stay at top level', async (_, targeted) => {
+          const { activity, ref } = topLevel('groupChat', { type: 'message', id: '100' });
+          if (targeted) (activity.recipient as { isTargeted?: boolean }).isTargeted = true;
+          const conversations = {
+            createActivity: jest.fn().mockResolvedValue({ id: 'sent' }),
+            createReplyChainActivity: jest.fn().mockResolvedValue({ id: 'sent' }),
+          };
+          (mockApiClient as unknown as { fromServiceUrl: jest.Mock }).fromServiceUrl = jest.fn().mockReturnValue({ conversations });
+          context = buildActivityContext(activity, { ref });
+
+          await context.plan().start([]);
+          await context.plan().complete('Done');
+
+          if (targeted) {
+            expect(conversations.createActivity).toHaveBeenCalledTimes(2);
+            expect(conversations.createReplyChainActivity).not.toHaveBeenCalled();
+          } else {
+            expect(conversations.createActivity).toHaveBeenCalledTimes(1);
+            expect(conversations.createActivity.mock.calls[0][1]).toMatchObject({ type: 'typing' });
+            expect(conversations.createReplyChainActivity).toHaveBeenCalledWith(
+              ref.conversation.id, '100', expect.objectContaining({ type: 'message', text: 'Done' })
+            );
+          }
         });
 
         it('does not start a thread for send when the app reply mode is thread', async () => {
