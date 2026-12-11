@@ -14,7 +14,7 @@ A test application demonstrating structured progress reporting.
 
 ## Streamed completion
 
-When using a plan, start the plan first and skip informative updates. Emit completion metadata last, after the answer text, then close explicitly:
+When using a plan with streaming, start the plan first and skip informative updates. Emit completion metadata last, after the answer text, then close explicitly:
 
 ```typescript
 ctx.stream.emit('Here is the answer.');
