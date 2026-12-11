@@ -231,6 +231,17 @@ describe('HttpStream', () => {
       expect(client.conversations.createActivity).not.toHaveBeenCalled();
     });
 
+    test('a 400 whose error message is not a string reports the HTTP error message', async () => {
+      const original = new AxiosError('Rejected', 'REJECTED', undefined, undefined, {
+        status: 400, statusText: 'Bad Request', headers: {}, config: { headers: new AxiosHeaders() }, data: { error: { message: { detail: 'Bad request' } } },
+      });
+      client.conversations.createReplyChainActivity = jest.fn().mockRejectedValue(original);
+      const stream = new HttpStream(client, ref, logger, { replyChain });
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      await expect(stream.close()).rejects.toMatchObject({ name: 'TerminalStreamError', message: 'Rejected', cause: original });
+    });
+
     test.each([400, 404, 403])('surfaces a rejected chat-thread final without fallback (status: %s)', async (status) => {
       const message = 'Final request rejected';
       const rejection = new AxiosError(message, 'REJECTED', undefined, undefined, {
@@ -800,8 +811,13 @@ describe('HttpStream', () => {
     await jest.advanceTimersByTimeAsync(30100);
     await assertion;
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    const flushFailures = () => logger.error.mock.calls.filter(([, message]: unknown[]) => message === 'flush failed').length;
+    const reported = flushFailures();
 
     failInFlight(outage);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(flushFailures()).toBe(reported + 1);
+    expect(logger.error.mock.calls.at(-1)?.[0]).toBe(outage);
     await jest.runAllTimersAsync();
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
   });

@@ -29,6 +29,13 @@ import {
 } from '../types';
 import { promises } from '../utils';
 
+/** Ends the retry loop at once when a request's stream cycle is retired or finished; carries the last real failure. */
+class CycleEndedError extends Error {
+  constructor(readonly failure: unknown) {
+    super('stream cycle ended');
+  }
+}
+
 /**
  * HTTP-based streaming implementation for Microsoft Teams activities.
  *
@@ -329,19 +336,23 @@ export class HttpStream implements IStreamer {
     const cycle = this._requestCycles.get(activity) ?? this._cycle;
     this._requestCycles.set(activity, cycle);
     let failure: { error: unknown } | undefined;
-    return promises.retry(async () => {
-      // Once the request's cycle is retired or finished, later attempts send nothing and report the last failure.
-      if (failure && cycle !== this._cycle) throw failure.error;
-      try {
-        return await this.send(activity);
-      } catch (error) {
-        failure = { error };
-        throw error;
-      }
-    }, {
-      logger: this._logger,
-      nonRetryable: [TerminalStreamError, PlanConflictStreamError],
-    });
+    try {
+      return await promises.retry(async () => {
+        // Once the request's cycle is retired or finished, stop retrying and report the last failure.
+        if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
+        try {
+          return await this.send(activity);
+        } catch (error) {
+          failure = { error };
+          throw cycle === this._cycle ? error : new CycleEndedError(error);
+        }
+      }, {
+        logger: this._logger,
+        nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
+      });
+    } catch (err) {
+      throw err instanceof CycleEndedError ? err.failure : err;
+    }
   }
 
   /**
@@ -631,7 +642,8 @@ export class HttpStream implements IStreamer {
 
       // HTTP 400 is terminal only for the request that starts the stream; later requests keep the default retries.
       if (err?.response?.status === 400 && !payload.id) {
-        const message: string = err.response.data?.error?.message ?? err.message;
+        const bodyMessage = err.response.data?.error?.message;
+        const message: string = typeof bodyMessage === 'string' ? bodyMessage : err.message;
         this._logger.warn(`Teams returned a streaming error: ${message}`);
         throw new TerminalStreamError(message, { cause: err });
       }
