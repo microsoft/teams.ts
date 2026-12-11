@@ -1,4 +1,7 @@
-import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
+import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
+
+import { Client } from '@microsoft/teams.api';
+import type { IMessageActivityInput, ITypingActivityInput } from '@microsoft/teams.api';
 
 import type { IStreamer } from '../index';
 import {
@@ -83,25 +86,122 @@ describe('HttpStream', () => {
       jest.clearAllTimers();
     });
 
-    test('creates the first chunk in the reply chain and sends the rest to the conversation', async () => {
+    test.each(['personal', 'groupChat', 'meeting'])('keeps every %s stream request in the reply chain', async (conversationType) => {
       client.conversations.createReplyChainActivity = jest.fn(async (_c: any, _r: any, activity: any) => ({ ...activity, id: 'stream-1' }));
       mockCreate();
-      const stream = new HttpStream(client, { ...ref, activityId: 'inbound-1' }, logger, { replyChain });
+      const stream = new HttpStream(client, {
+        ...ref, activityId: 'inbound-1', conversation: { ...ref.conversation, conversationType },
+      }, logger, { replyChain });
 
       stream.emit('one');
       await jest.advanceTimersByTimeAsync(0);
       stream.emit('two');
       await jest.advanceTimersByTimeAsync(600);
+      await stream.close();
 
-      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(3);
       expect(client.conversations.createReplyChainActivity).toHaveBeenCalledWith(
         'chat-id',
         'root-1',
         expect.objectContaining({ type: 'typing', replyToId: 'inbound-1' })
       );
-      expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
-      expect(client.conversations.createActivity.mock.calls[0][0]).toBe('conversation-id');
-      expect(client.conversations.createActivity.mock.calls[0][1].id).toBe('stream-1');
+      expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
+        'chat-id', 'root-1', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'onetwo' })
+      );
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['personal', 'emit'], ['personal', 'update'],
+      ['groupChat', 'emit'], ['groupChat', 'update'],
+      ['channel', 'update'], ['unplaced', 'update'],
+    ] as const)('uses the expected wire route for %s starting with %s', async (scope, start) => {
+      const requests: { method?: string; path: string; payload: IMessageActivityInput | ITypingActivityInput }[] = [];
+      const card = { contentType: 'application/vnd.microsoft.card.adaptive', content: { type: 'AdaptiveCard', version: '1.5', body: [] } };
+      const plan = { type: 'planInfo' as const, planType: 'complete' as const };
+      jest.replaceProperty(axios.defaults, 'adapter', async (config: InternalAxiosRequestConfig) => {
+        requests.push({ method: config.method, path: new URL(config.url ?? '').pathname, payload: JSON.parse(config.data) });
+        return {
+          config, headers: {}, statusText: '',
+          status: requests.length === 1 ? 201 : 202,
+          data: requests.length === 1 ? { id: 'stream-1' } : '',
+        };
+      });
+      try {
+        const api = new Client('https://example.test');
+        const stream = new HttpStream(api, {
+          ...ref, conversation: { ...ref.conversation, conversationType: scope === 'unplaced' ? 'personal' : scope },
+        }, logger, scope === 'unplaced' ? undefined : { replyChain });
+        stream[start]('one');
+        await jest.runAllTimersAsync();
+        stream.emit({ type: 'message', text: 'two', attachments: [card], entities: [plan] });
+        await jest.runAllTimersAsync();
+        const result = await stream.close();
+
+        const chainPath = '/v3/conversations/chat-id/replyChains/root-1';
+        const activitiesPath = '/v3/conversations/conversation-id/activities';
+        const expected = scope === 'unplaced'
+          ? [activitiesPath, activitiesPath, activitiesPath]
+          : scope === 'channel' ? [chainPath, activitiesPath, activitiesPath] : [chainPath, chainPath, chainPath];
+        expect(requests.map(({ path }) => path)).toEqual(expected);
+        expect(requests.map(({ method }) => method)).toEqual(['post', 'post', 'post']);
+        expect(requests.slice(1).map(({ payload }) => payload.id)).toEqual(['stream-1', 'stream-1']);
+        expect(requests[2].payload).toMatchObject({
+          type: 'message', id: 'stream-1', attachments: [card], entities: expect.arrayContaining([plan]),
+          channelData: { streamType: 'final', streamId: 'stream-1' },
+        });
+        expect(result).toMatchObject({ id: 'stream-1', text: start === 'emit' ? 'onetwo' : 'two' });
+      } finally {
+        jest.restoreAllMocks();
+      }
+    });
+
+    test.each([
+      ['a missing', undefined],
+      ['a channel', 'channel'],
+    ])('sends only the first request to the reply chain for %s conversation type', async (_, conversationType) => {
+      client.conversations.createReplyChainActivity = jest.fn(async (_c: any, _r: any, activity: any) => ({ ...activity, id: 'stream-1' }));
+      mockCreate();
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType } }, logger, { replyChain });
+
+      stream.emit('one');
+      await jest.advanceTimersByTimeAsync(0);
+      stream.emit('two');
+      await jest.advanceTimersByTimeAsync(600);
+      await stream.close();
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledWith('chat-id', 'root-1', expect.objectContaining({ type: 'typing', text: 'one' }));
+      expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+      expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+        'conversation-id', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'onetwo' })
+      );
+    });
+
+    test('keeps a placed stream timeout recovery on the plain message update route', async () => {
+      const timeout = Object.assign(new Error('Forbidden'), {
+        response: { status: 403, data: { error: { message: 'exceeded streaming time' } } },
+      });
+      client.conversations.createReplyChainActivity = jest.fn()
+        .mockResolvedValueOnce({ id: 'stream-1' }).mockRejectedValueOnce(timeout);
+      client.conversations.updateActivity.mockResolvedValue({ id: 'stream-1' });
+      mockCreate();
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType: 'groupChat' } }, logger, { replyChain });
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      await jest.runAllTimersAsync();
+      await expect(closing).resolves.toMatchObject({ id: 'stream-1', text: 'Answer' });
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(2);
+      expect(client.conversations.updateActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.updateActivity).toHaveBeenCalledWith(
+        'conversation-id', 'stream-1', expect.objectContaining({ type: 'message', id: 'stream-1', text: 'Answer' })
+      );
+      const payload = client.conversations.updateActivity.mock.calls[0][2];
+      expect(payload.entities).not.toContainEqual(expect.objectContaining({ type: 'streaminfo' }));
+      expect(payload.channelData).toBeUndefined();
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
     });
 
     test.each([404, 400])('does not fall back to the conversation in a chat when the reply chain route answers %s', async (status) => {
@@ -116,6 +216,66 @@ describe('HttpStream', () => {
 
       expect(client.conversations.createReplyChainActivity).toHaveBeenCalled();
       expect(client.conversations.createActivity).not.toHaveBeenCalled();
+    });
+
+    test('a 400 on the first chat-thread request is terminal', async () => {
+      const original = new AxiosError('Rejected', 'REJECTED', undefined, undefined, {
+        status: 400, statusText: 'Bad Request', headers: {}, config: { headers: new AxiosHeaders() }, data: { error: { message: 'Bad request' } },
+      });
+      client.conversations.createReplyChainActivity = jest.fn().mockRejectedValue(original);
+      const stream = new HttpStream(client, ref, logger, { replyChain });
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      await expect(stream.close()).rejects.toMatchObject({ name: 'TerminalStreamError', message: 'Bad request', cause: original });
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
+    });
+
+    test('a 400 whose error message is not a string reports the HTTP error message', async () => {
+      const original = new AxiosError('Rejected', 'REJECTED', undefined, undefined, {
+        status: 400, statusText: 'Bad Request', headers: {}, config: { headers: new AxiosHeaders() }, data: { error: { message: { detail: 'Bad request' } } },
+      });
+      client.conversations.createReplyChainActivity = jest.fn().mockRejectedValue(original);
+      const stream = new HttpStream(client, ref, logger, { replyChain });
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      await expect(stream.close()).rejects.toMatchObject({ name: 'TerminalStreamError', message: 'Rejected', cause: original });
+    });
+
+    test.each([400, 404, 403])('surfaces a rejected chat-thread final without fallback (status: %s)', async (status) => {
+      const message = 'Final request rejected';
+      const rejection = new AxiosError(message, 'REJECTED', undefined, undefined, {
+        status, statusText: 'Rejected', headers: {}, config: { headers: new AxiosHeaders() },
+        data: { error: { message } },
+      });
+      const chain = { ...replyChain, replyChainId: '1680000000000' };
+      client.conversations.createReplyChainActivity = jest.fn()
+        .mockRejectedValue(rejection).mockResolvedValueOnce({ id: 'stream-1' });
+      mockCreate();
+      const stream = new HttpStream(client, { ...ref, conversation: { ...ref.conversation, conversationType: 'groupChat' } }, logger, { replyChain: chain });
+      const onClose = jest.fn();
+      stream.events.on('close', onClose);
+      stream.emit('Answer');
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      const assertion = status === 403
+        ? expect(closing).rejects.toMatchObject({ name: 'TerminalStreamError', message })
+        : expect(closing).rejects.toBe(rejection);
+      await jest.runAllTimersAsync();
+      await assertion;
+      if (status === 403) {
+        await closing.catch((error: TerminalStreamError) => {
+          expect(error.cause).toBe(rejection);
+        });
+      }
+
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(status === 403 ? 2 : 6);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
+        'chat-id', chain.replyChainId, expect.objectContaining({ type: 'message', id: 'stream-1', text: 'Answer' })
+      );
+      expect(client.conversations.createActivity).not.toHaveBeenCalled();
+      expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
     });
 
     describe('in a channel', () => {
@@ -157,6 +317,12 @@ describe('HttpStream', () => {
         expect(second.id).toBe('activity-1');
         expect(second.channelData.streamId).toBe('activity-1');
         expect(second.channelData.streamSequence).toBe(2);
+        await stream.close();
+        expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(1);
+        expect(client.conversations.createActivity).toHaveBeenCalledTimes(3);
+        expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+          'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-1' })
+        );
       });
 
       test.each([
@@ -179,6 +345,78 @@ describe('HttpStream', () => {
         expect(client.conversations.createActivity).not.toHaveBeenCalled();
       });
     });
+  });
+
+  test('keeps the successful stream id and sequence after a chunk listener throws', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    const error = new Error('Chunk listener failed');
+    stream.events.once('chunk', () => { throw error; });
+    stream.emit('First');
+    await jest.runAllTimersAsync();
+    expect(logger.error).toHaveBeenCalledWith(error, 'flush failed');
+
+    stream.emit(' second');
+    await jest.runAllTimersAsync();
+    await expect(stream.close()).resolves.toMatchObject({ text: 'First second' });
+
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(3);
+    expect(client.conversations.createActivity).toHaveBeenNthCalledWith(
+      2, 'conversation-id', expect.objectContaining({
+        type: 'typing', id: 'activity-1', text: 'First second',
+        channelData: expect.objectContaining({ streamSequence: 2, streamId: 'activity-1' }),
+      })
+    );
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-1' })
+    );
+  });
+
+  test('keeps the successful final result when a close listener throws without resending', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    const error = new Error('Close listener failed');
+    const onClose = jest.fn();
+    let closedDuringNotification: boolean | undefined;
+    stream.events.on('close', onClose);
+    stream.events.once('close', () => {
+      closedDuringNotification = stream.closed;
+      throw error;
+    });
+    stream.emit('Answer');
+    await jest.runAllTimersAsync();
+
+    await expect(stream.close()).rejects.toBe(error);
+    expect(closedDuringNotification).toBe(true);
+    expect(stream.closed).toBe(true);
+    await expect(stream.close()).resolves.toMatchObject({
+      type: 'message', id: 'activity-2', text: 'Answer',
+    });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('preserves a fresh message started by a successful close listener', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    stream.events.once('close', () => { stream.emit('Second'); });
+    stream.emit('First');
+    await jest.runAllTimersAsync();
+
+    const first = await stream.close();
+    await jest.runAllTimersAsync();
+    expect(stream.closed).toBe(false);
+    const second = await stream.close();
+
+    expect(first).toMatchObject({ text: 'First' });
+    expect(second).toMatchObject({ text: 'Second' });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(4);
+    const nextStart: ITypingActivityInput = client.conversations.createActivity.mock.calls[2][1];
+    expect(nextStart).toMatchObject({ type: 'typing', text: 'Second' });
+    expect(nextStart.id).toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', id: 'activity-3', text: 'Second' })
+    );
   });
 
   test('stream multiple emits with timer', async () => {
@@ -267,6 +505,7 @@ describe('HttpStream', () => {
     expect(error.response).toBe(response);
     expect(error.cause).toBe(original);
     expect(stream.timedOut).toBe(false);
+    await expect(stream.close()).rejects.toBe(error);
   });
 
   test('update sends typing activity', async () => {
@@ -285,19 +524,466 @@ describe('HttpStream', () => {
     expect(stream['index']).toBe(0);
   });
 
-  test('stream all timeouts fail handled gracefully', async () => {
-    const getCallCount = mockCreate(10);
-
+  test.each([400, 404, 429, 500, undefined])('surfaces failure to start a response after retries without an additional close wait (status: %s)', async (status) => {
+    const message = 'Start failed';
+    const original = status === undefined ? new Error(message) : new AxiosError(message, 'REJECTED', undefined, undefined, {
+      status, statusText: 'Rejected', headers: {}, config: { headers: new AxiosHeaders() },
+      data: { error: { message } },
+    });
+    client.conversations.createActivity.mockRejectedValue(original);
     const stream = new HttpStream(client, ref, logger);
-
-    stream.emit('Test message with all timeouts');
-
-    // run all timers to exhaust retries
+    stream.emit('Rejected content');
     await jest.runAllTimersAsync();
-    expect(getCallCount()).toBe(5);
+    const attempts = status === 400 ? 1 : 5;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(attempts);
+    const failed = logger.error.mock.calls[0][0];
+    if (status === 400) {
+      expect(failed).toBeInstanceOf(TerminalStreamError);
+      expect(failed.message).toBe(message);
+      expect(failed.cause).toBe(original);
+    } else {
+      expect(failed).toBe(original);
+    }
+    const afterRetries = Date.now();
+    const closing = stream.close();
+    const rejection = expect(closing).rejects.toBe(failed);
+    await jest.runAllTimersAsync();
+    await rejection;
+    expect(Date.now() - afterRetries).toBeLessThan(status === 400 ? 1000 : 10000);
+    await expect(stream.close()).resolves.toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(status === 400 ? 1 : 10);
+    expect(logger.warn).not.toHaveBeenCalledWith('Timeout while waiting for id and queue to flush');
+  });
 
-    const res = await stream.close();
-    expect(res).toBeUndefined();
+  test('starts a response after a transient failure within the existing retries', async () => {
+    const getCallCount = mockCreate(2);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Recovered answer');
+    await jest.runAllTimersAsync();
+    expect(getCallCount()).toBe(3);
+    await expect(stream.close()).resolves.toMatchObject({ text: 'Recovered answer' });
+    expect(getCallCount()).toBe(4);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['emit', 'Before outage recovered'],
+    ['update', 'Before outage'],
+  ] as const)('recovers buffered content on the next %s after start retries fail', async (next, text) => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Before outage');
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
+    stream[next](' recovered');
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    await expect(stream.close()).resolves.toMatchObject({ text });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
+    expect(client.conversations.createActivity.mock.calls[5][1].text).toBe(text);
+  });
+
+  test('close starts buffered content when the service recovers after the first retry budget', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Recovered at close');
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    const assertion = expect(closing).resolves.toMatchObject({ text: 'Recovered at close' });
+    await jest.runAllTimersAsync();
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
+    expect(client.conversations.createActivity.mock.calls[5][1].type).toBe('typing');
+    expect(client.conversations.createActivity.mock.calls[6][1].type).toBe('message');
+  });
+
+  test.each(['emit', 'update'] as const)('close throws the latest error after one final retry budget (start: %s)', async (start) => {
+    const initial = new Error('Initial outage');
+    const latest = new Error('Still unavailable');
+    let calls = 0;
+    client.conversations.createActivity.mockImplementation(async () => {
+      calls++;
+      if (calls > 10) return { id: 'late-recovery' };
+      throw calls <= 5 ? initial : latest;
+    });
+    const stream = new HttpStream(client, ref, logger);
+    stream[start]('Pending response');
+    await jest.runAllTimersAsync();
+    expect(calls).toBe(5);
+    const afterInitial = Date.now();
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(latest);
+    await jest.runAllTimersAsync();
+    await assertion;
+    expect(calls).toBe(10);
+    expect(Date.now() - afterInitial).toBeLessThan(10000);
+    await expect(stream.close()).resolves.toBeUndefined();
+    expect(calls).toBe(10);
+    expect(logger.warn).not.toHaveBeenCalledWith('Timeout while waiting for id and queue to flush');
+  });
+
+  test.each(['emit', 'update'] as const)('overlapping closes share one failed-start recovery budget (start: %s)', async (start) => {
+    const initial = new Error('Initial outage');
+    const latest = new Error('Recovery failed');
+    let calls = 0;
+    client.conversations.createActivity.mockImplementation(async () => {
+      calls++;
+      if (calls === 10) await new Promise((resolve) => setTimeout(resolve, 10));
+      throw calls <= 5 ? initial : latest;
+    });
+    const stream = new HttpStream(client, ref, logger);
+    stream[start]('Pending response');
+    await jest.runAllTimersAsync();
+    expect(calls).toBe(5);
+    const afterInitial = Date.now();
+    const first = stream.close();
+    await jest.advanceTimersByTimeAsync(50);
+    const second = stream.close();
+    const settled = Promise.allSettled([first, second]);
+    await jest.runAllTimersAsync();
+    const results = await settled;
+    let failures = 0;
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        expect(result.reason).toBe(latest);
+        failures++;
+      } else {
+        expect(result.value).toBeUndefined();
+      }
+    }
+    expect(failures).toBe(1);
+    expect(calls).toBe(10);
+    expect(Date.now() - afterInitial).toBeLessThan(10000);
+    await expect(stream.close()).resolves.toBeUndefined();
+    expect(calls).toBe(10);
+    expect(logger.warn).not.toHaveBeenCalledWith('Timeout while waiting for id and queue to flush');
+  });
+
+  test('a new failed response cycle has its own close-time recovery budget', async () => {
+    const stream = new HttpStream(client, ref, logger);
+    for (const latest of [new Error('First recovery failed'), new Error('Second recovery failed')]) {
+      const initial = new Error('Initial outage');
+      let calls = 0;
+      client.conversations.createActivity.mockImplementation(async () => {
+        calls++;
+        throw calls <= 5 ? initial : latest;
+      });
+      stream.emit('New response');
+      await jest.runAllTimersAsync();
+      expect(calls).toBe(5);
+      const closing = stream.close();
+      const assertion = expect(closing).rejects.toBe(latest);
+      await jest.runAllTimersAsync();
+      await assertion;
+      expect(calls).toBe(10);
+      await expect(stream.close()).resolves.toBeUndefined();
+    }
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(20);
+  });
+
+  test('a late startup success after a reported failure is not finalized and does not change a fresh cycle', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    const closed = jest.fn();
+    stream.events.on('close', closed);
+    stream.emit('Old response');
+    await jest.runAllTimersAsync();
+    const recorded = logger.error.mock.calls[0][0];
+    let finishOld!: (value: { id: string }) => void;
+    let finishNew!: (value: { id: string }) => void;
+    client.conversations.createActivity
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishNew = resolve; }));
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(recorded);
+    await jest.advanceTimersByTimeAsync(0);
+    stream.emit(' with queued text');
+    await jest.advanceTimersByTimeAsync(30100);
+    await assertion;
+
+    stream.emit('New response');
+    const next = stream.close();
+    finishOld({ id: 'old-stream' });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
+    expect(client.conversations.createActivity.mock.calls.filter(([, activity]: any[]) => activity.type === 'message')).toHaveLength(0);
+    expect(stream.closed).toBe(false);
+
+    finishNew({ id: 'new-stream' });
+    await jest.runAllTimersAsync();
+    const result = await next;
+    expect(result).toMatchObject({ text: 'New response' });
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', id: 'new-stream', text: 'New response' })
+    );
+    expect(await stream.close()).toBe(result);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  test('a late old start success neither finalizes nor changes a newer already-started cycle', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Old response');
+    await jest.runAllTimersAsync();
+    const recorded = logger.error.mock.calls[0][0];
+    let finishOld!: (value: { id: string }) => void;
+    client.conversations.createActivity
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
+      .mockResolvedValueOnce({ id: 'new-stream' });
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(recorded);
+    await jest.advanceTimersByTimeAsync(30100);
+    await assertion;
+    stream.emit('New response');
+    await jest.advanceTimersByTimeAsync(0);
+
+    finishOld({ id: 'old-stream' });
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
+    expect(client.conversations.createActivity.mock.calls.filter(([, activity]: any[]) => activity.type === 'message')).toHaveLength(0);
+    expect(stream.closed).toBe(false);
+    const next = stream.close();
+    await jest.runAllTimersAsync();
+    await expect(next).resolves.toMatchObject({ text: 'New response' });
+  });
+
+  test.each([
+    ['a PlanConflict', 409, { error: { code: 'PlanConflict', message: 'Plan already completed' } }, 'PlanConflictStreamError'],
+    ['a streaming timeout', 403, { error: { message: 'Content stream was not allowed: exceeded streaming time' } }, 'StreamTimedOutError'],
+  ])('a stale duplicate Plan final rejected with %s does not reset a newer cycle', async (_, status, data, name) => {
+    const stream = new HttpStream(client, ref, logger);
+    let finishStart!: (value: { id: string }) => void;
+    let finishFirst!: (value: { id: string }) => void;
+    let rejectSecond!: (error: unknown) => void;
+    const conflict = new AxiosError('Plan rejected', 'REJECTED', undefined, undefined, {
+      status, statusText: 'Rejected', headers: {}, config: { headers: new AxiosHeaders() }, data,
+    });
+    client.conversations.createActivity
+      .mockImplementation(async (_id: string, activity: any) => ({ ...activity, id: 'stream-2' }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishStart = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectSecond = reject; }));
+    stream.emit({ type: 'message', text: 'Plan answer', entities: [{ type: 'planInfo', planType: 'complete' }] as any });
+    const first = stream.close();
+    await jest.advanceTimersByTimeAsync(50);
+    const second = stream.close();
+    finishStart({ id: 'stream-1' });
+    await jest.advanceTimersByTimeAsync(100);
+    finishFirst({ id: 'stream-1' });
+    await first;
+
+    stream.emit('Next answer');
+    await jest.advanceTimersByTimeAsync(0);
+    const secondAssertion = expect(second).rejects.toMatchObject({ name });
+    rejectSecond(conflict);
+    await secondAssertion;
+    await expect(stream.close()).resolves.toMatchObject({ id: 'stream-2', text: 'Next answer' });
+  });
+
+  test('cleared failed-start content sends no recovery request and reports the recorded failure', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Discarded response');
+    await jest.runAllTimersAsync();
+    const recorded = logger.error.mock.calls[0][0];
+    stream.clearText();
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(recorded);
+    await jest.runAllTimersAsync();
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
+    expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+  });
+
+  test('a start attempt still in flight when close reports at its deadline is not retried after it fails', async () => {
+    const outage = new Error('down');
+    let failInFlight!: (error: Error) => void;
+    client.conversations.createActivity
+      .mockRejectedValue(outage)
+      .mockRejectedValueOnce(outage).mockRejectedValueOnce(outage).mockRejectedValueOnce(outage)
+      .mockRejectedValueOnce(outage).mockRejectedValueOnce(outage)
+      .mockImplementationOnce(() => new Promise((_, reject) => { failInFlight = reject; }));
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Answer');
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    const assertion = expect(closing).rejects.toBe(outage);
+    await jest.advanceTimersByTimeAsync(30100);
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    const flushFailures = () => logger.error.mock.calls.filter(([, message]: unknown[]) => message === 'flush failed').length;
+    const reported = flushFailures();
+
+    failInFlight(outage);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(flushFailures()).toBe(reported + 1);
+    expect(logger.error.mock.calls.at(-1)?.[0]).toBe(outage);
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+  });
+
+  test('a failed start with a non-cloneable value in an informative update still recovers without an unhandled rejection', async () => {
+    mockCreate(5);
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const stream = new HttpStream(client, ref, logger);
+      stream.emit({ type: 'typing', text: 'Thinking', channelData: { streamType: 'informative', onRender: () => {} } as any });
+      await jest.runAllTimersAsync();
+      const closing = stream.close();
+      await jest.runAllTimersAsync();
+      await expect(closing).resolves.toBeUndefined();
+      expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+      expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+        'conversation-id', expect.objectContaining({ type: 'typing', text: 'Thinking' })
+      );
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  test('close replays the latest drained informative update after failed starts', async () => {
+    mockCreate(10);
+    const stream = new HttpStream(client, ref, logger);
+    stream.update('First');
+    stream.update('Second');
+    stream.update('Third');
+    await jest.runAllTimersAsync();
+    stream.update('Latest', 'extendedmarkdown');
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    await jest.runAllTimersAsync();
+    await expect(closing).resolves.toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(11);
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ text: 'Latest', textFormat: 'extendedmarkdown' })
+    );
+  });
+
+  test('an emit during the final send does not send a second final', async () => {
+    mockCreate();
+    const stream = new HttpStream(client, ref, logger);
+    const closed = jest.fn();
+    stream.events.on('close', closed);
+    stream.emit('A');
+    await jest.runAllTimersAsync();
+    let finishFinal!: (value: { id: string }) => void;
+    let finishChunk!: (value: { id: string }) => void;
+    client.conversations.createActivity
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFinal = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishChunk = resolve; }));
+    const closing = stream.close();
+    await jest.advanceTimersByTimeAsync(0);
+    stream.emit(' B');
+    await jest.advanceTimersByTimeAsync(0);
+    finishFinal({ id: 'activity-1' });
+    await closing;
+    finishChunk({ id: 'activity-1' });
+    await jest.runAllTimersAsync();
+    const finals = client.conversations.createActivity.mock.calls.filter(([, activity]: any[]) => activity.type === 'message');
+    expect(finals).toHaveLength(1);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { error: null }, { error: { message: 123 } }, [], { error: { message: null } },
+  ])('a malformed 403 streaming error body is still a terminal stream error (%p)', async (data) => {
+    const original = new AxiosError('Rejected', 'REJECTED', undefined, undefined, {
+      status: 403, statusText: 'Rejected', headers: {}, config: { headers: new AxiosHeaders() }, data,
+    });
+    client.conversations.createActivity.mockRejectedValue(original);
+    const stream = new HttpStream(client, ref, logger);
+    const sending = stream['sendWithRetry']({ type: 'typing', text: 'Content' });
+    const assertion = expect(sending).rejects.toMatchObject({ name: 'TerminalStreamError', message: '', cause: original });
+    await jest.runAllTimersAsync();
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
+  });
+
+  test('close retries an informative-only start with its format and does not invent a final message', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    const chunks = jest.fn();
+    const finals = jest.fn();
+    stream.events.on('chunk', chunks);
+    stream.events.on('close', finals);
+    stream.update('Thinking...', 'extendedmarkdown');
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    await jest.runAllTimersAsync();
+    await expect(closing).resolves.toBeUndefined();
+    const calls: [string, ITypingActivityInput][] = client.conversations.createActivity.mock.calls;
+    expect(calls).toHaveLength(6);
+    expect(calls[5][1]).toMatchObject({
+      type: 'typing', text: 'Thinking...', textFormat: 'extendedmarkdown',
+      channelData: { streamType: 'informative' },
+    });
+    expect(calls[5][1].entities?.filter(({ type }) => type === 'streaminfo')).toHaveLength(1);
+    expect(chunks).toHaveBeenCalledTimes(1);
+    expect(finals).not.toHaveBeenCalled();
+  });
+
+  test('close preserves queued content and final metadata after an informative start fails', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    const card = { contentType: 'application/vnd.microsoft.card.adaptive', content: { type: 'AdaptiveCard', version: '1.5', body: [] } };
+    const chunks = jest.fn();
+    const finals = jest.fn();
+    stream.events.on('chunk', chunks);
+    stream.events.on('close', finals);
+    stream.update('Thinking...', 'markdown');
+    stream.emit({ type: 'message', text: 'Answer', textFormat: 'extendedmarkdown', attachments: [card] });
+    stream.emit({ type: 'message', text: ' continued', textFormat: 'extendedmarkdown', attachments: [card] });
+    await jest.runAllTimersAsync();
+    const closing = stream.close();
+    await jest.runAllTimersAsync();
+    await expect(closing).resolves.toMatchObject({ text: 'Answer continued' });
+    const calls: [string, IMessageActivityInput | ITypingActivityInput][] = client.conversations.createActivity.mock.calls;
+    expect(calls).toHaveLength(8);
+    expect(calls[5][1]).toMatchObject({ type: 'typing', text: 'Thinking...', textFormat: 'markdown' });
+    expect(calls[6][1]).toMatchObject({ type: 'typing', text: 'Answer continued' });
+    expect(calls[7][1]).toMatchObject({
+      type: 'message', text: 'Answer continued', textFormat: 'extendedmarkdown', attachments: [card],
+      id: 'activity-6',
+    });
+    expect(chunks).toHaveBeenCalledTimes(2);
+    expect(finals).toHaveBeenCalledTimes(1);
+  });
+
+  test('close waits for a recovering start in flight rather than throwing its stale failure', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Before outage');
+    await jest.runAllTimersAsync();
+    let finish!: (value: { id: string }) => void;
+    client.conversations.createActivity.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    stream.emit(' recovered');
+    let settled = false;
+    const closing = stream.close().finally(() => { settled = true; });
+    const assertion = expect(closing).resolves.toMatchObject({ text: 'Before outage recovered' });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    finish({ id: 'recovered' });
+    await jest.runAllTimersAsync();
+    await assertion;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(7);
+  });
+
+  test('a recognized timeout during recovery clears the old failure without another start attempt', async () => {
+    mockCreate(5);
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Before outage');
+    await jest.runAllTimersAsync();
+    client.conversations.createActivity.mockRejectedValueOnce(Object.assign(new Error('Timed out'), {
+      response: { status: 403, data: { error: { message: 'exceeded streaming time' } } },
+    }));
+    stream.emit(' continued');
+    await jest.runAllTimersAsync();
+    await expect(stream.close()).resolves.toBeUndefined();
+    expect(stream.timedOut).toBe(true);
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
   });
 
   test('sequence of update and emit', async () => {
@@ -316,21 +1002,105 @@ describe('HttpStream', () => {
 
   });
 
-  test('close times out if queue never flushes and id not set', async () => {
+  // close() polls every 100 ms and reports the deadline on the first poll where more than 30 s have passed, so it settles at 30.1 s.
+  test.each(['emit', 'update'] as const)('close preserves its wait deadline while its recovery start is still pending (start: %s)', async (start) => {
+    mockCreate(5);
     const stream = new HttpStream(client, ref, logger);
-
-    stream.emit('Message that will not flush');
-
-    // promise not resolved yet, so no id set
-    const res = stream.close();
-
-    // Fast-forward timers to trigger timeout
+    stream[start]('Response awaiting recovery');
     await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
+    const recorded = logger.error.mock.calls[0][0];
+    client.conversations.createActivity.mockReturnValueOnce(new Promise(() => {}));
+
+    let settled = false;
+    const closing = stream.close().finally(() => { settled = true; });
+    const assertion = expect(closing).rejects.toBe(recorded);
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(settled).toBe(false);
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(settled).toBe(true);
+    await assertion;
     expect(logger.warn).toHaveBeenCalledWith(
       'Timeout while waiting for id and queue to flush'
     );
-    const result = await res;
-    expect(result).toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(6);
+    expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+
+    const later = stream.close();
+    await jest.advanceTimersByTimeAsync(100);
+    await expect(later).resolves.toBeUndefined();
+  });
+
+  test('close preserves its wait deadline while the request to start the response is still pending', async () => {
+    const stream = new HttpStream(client, ref, logger);
+    let finish!: (value: { id: string }) => void;
+    client.conversations.createActivity.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+
+    stream.emit('Message that will not flush');
+    let settled = false;
+    const closing = stream.close().finally(() => { settled = true; });
+
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(settled).toBe(false);
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(100);
+    await expect(closing).resolves.toBeUndefined();
+    expect(settled).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Timeout while waiting for id and queue to flush'
+    );
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
+    expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+
+    // The expired close has stopped, so a late start is finalized only by a later close.
+    client.conversations.createActivity.mockImplementation(async (_id: string, activity: any) => activity);
+    finish({ id: 'late-stream' });
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
+    expect(stream.closed).toBe(false);
+    await expect(stream.close()).resolves.toMatchObject({ id: 'late-stream', text: 'Message that will not flush' });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+  });
+
+  test('a start that succeeds before the poll that checks the deadline is still finalized', async () => {
+    const stream = new HttpStream(client, ref, logger);
+    let finish!: (value: { id: string }) => void;
+    client.conversations.createActivity
+      .mockImplementation(async (_id: string, activity: any) => activity)
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    stream.emit('Late start');
+    const closing = stream.close();
+    await jest.advanceTimersByTimeAsync(30050);
+    finish({ id: 'late-stream' });
+    await jest.advanceTimersByTimeAsync(50);
+    await expect(closing).resolves.toMatchObject({ type: 'message', id: 'late-stream', text: 'Late start' });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(2);
+  });
+
+  test('a start failure recorded after close stopped waiting stays for the next emit to retry', async () => {
+    const failure = new Error('network');
+    let failStart!: (error: Error) => void;
+    client.conversations.createActivity
+      .mockRejectedValue(failure)
+      .mockImplementationOnce(() => new Promise((_, reject) => { failStart = reject; }));
+    const stream = new HttpStream(client, ref, logger);
+    stream.emit('Buffered');
+    const closing = stream.close();
+    await jest.advanceTimersByTimeAsync(30100);
+    await expect(closing).resolves.toBeUndefined();
+
+    failStart(failure);
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(5);
+
+    mockCreate();
+    stream.emit(' text');
+    await jest.runAllTimersAsync();
+    expect(client.conversations.createActivity.mock.calls[5][1]).toMatchObject({ type: 'typing', text: 'Buffered text' });
+    await expect(stream.close()).resolves.toMatchObject({ type: 'message', text: 'Buffered text' });
   });
 
   test('close sends final message with streamType final after update', async () => {
@@ -618,6 +1388,130 @@ describe('HttpStream', () => {
     ['Content stream was canceled by user.', TerminalStreamError],
   ];
 
+  test.each((['emit', 'update'] as const).flatMap((reopen) => [
+    [reopen, new TerminalStreamError('Reply chain not supported in this conversation')] as const,
+    [reopen, new Error('Retry exhaustion')] as const,
+  ]))('reports a failed response start once and starts fresh with %s (%p)', async (reopen, error) => {
+    const stream = new HttpStream(client, ref, logger);
+    mockCreate();
+    client.conversations.createActivity.mockRejectedValue(error);
+    const onClose = jest.fn();
+    stream.events.on('close', onClose);
+
+    const rejectedCard = {
+      contentType: 'application/vnd.microsoft.card.adaptive',
+      content: { type: 'AdaptiveCard', version: '1.5', body: [] },
+    };
+    stream.emit({
+      type: 'message', text: 'Rejected text', attachments: [rejectedCard],
+      channelData: { feedbackLoop: { type: 'default' } },
+    });
+    await jest.runAllTimersAsync();
+    let attempts = error instanceof TerminalStreamError ? 1 : 5;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(attempts);
+    stream.emit('Queued after rejection');
+    await jest.runAllTimersAsync();
+    if (!(error instanceof TerminalStreamError)) attempts += 5;
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(attempts);
+
+    const closing = stream.close();
+    const rejection = expect(closing).rejects.toBe(error);
+    await jest.runAllTimersAsync();
+    await rejection;
+    if (!(error instanceof TerminalStreamError)) attempts += 5;
+    expect(onClose).not.toHaveBeenCalled();
+    await expect(stream.close()).resolves.toBeUndefined();
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(attempts);
+
+    mockCreate();
+    stream[reopen]('Fresh');
+    await jest.runAllTimersAsync();
+    if (reopen === 'update') {
+      await expect(stream.close()).resolves.toBeUndefined();
+      expect(client.conversations.createActivity).toHaveBeenCalledTimes(attempts + 1);
+      expect(onClose).not.toHaveBeenCalled();
+      stream.emit('Fresh answer');
+      await jest.runAllTimersAsync();
+    }
+    await expect(stream.close()).resolves.toBeDefined();
+
+    const calls: [string, IMessageActivityInput | ITypingActivityInput][] =
+      client.conversations.createActivity.mock.calls.slice(attempts);
+    expect(calls).not.toHaveLength(0);
+    for (const [, payload] of calls) {
+      expect(payload.text ?? '').not.toContain('Rejected text');
+      expect(payload.text ?? '').not.toContain('Queued after rejection');
+      if (payload.type === 'message') {
+        expect(payload.attachments ?? []).not.toContainEqual(rejectedCard);
+      }
+      expect(payload.channelData?.feedbackLoop).toBeUndefined();
+    }
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['emit', 'update'] as const)('reports a rejected response start promptly when close is waiting with queued text (start: %s)', async (start) => {
+    const stream = new HttpStream(client, ref, logger);
+    const error = new TerminalStreamError('Reply chain not supported in this conversation');
+    let rejectRequest!: (error: Error) => void;
+    client.conversations.createActivity.mockReturnValue(new Promise((_resolve, reject) => {
+      rejectRequest = reject;
+    }));
+    stream[start]('Rejected text');
+    stream.emit('Queued while sending');
+    const closing = stream.close();
+    const rejection = expect(closing).rejects.toBe(error);
+    const started = Date.now();
+
+    rejectRequest(error);
+    await jest.runAllTimersAsync();
+    await rejection;
+
+    expect(Date.now() - started).toBeLessThanOrEqual(100);
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
+    expect(client.conversations.updateActivity).not.toHaveBeenCalled();
+    await expect(stream.close()).resolves.toBeUndefined();
+  });
+
+  test('releases another waiting close promptly after reporting a rejected response start', async () => {
+    const stream = new HttpStream(client, ref, logger);
+    const error = new TerminalStreamError('Reply chain not supported in this conversation');
+    client.conversations.createActivity.mockRejectedValue(error);
+    const onClose = jest.fn();
+    stream.events.on('close', onClose);
+    stream.emit('Rejected text');
+    const started = Date.now();
+    const closing = Promise.allSettled([stream.close(), stream.close()]);
+
+    await jest.runAllTimersAsync();
+
+    expect(await closing).toEqual(expect.arrayContaining([
+      { status: 'rejected', reason: error },
+      { status: 'fulfilled', value: undefined },
+    ]));
+    expect(Date.now() - started).toBeLessThanOrEqual(100);
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  test('keeps existing finalization after a later background request fails', async () => {
+    const stream = new HttpStream(client, ref, logger);
+    mockCreate();
+    stream.emit('First');
+    await jest.runAllTimersAsync();
+    client.conversations.createActivity.mockRejectedValueOnce(new TerminalStreamError('Later rejection'));
+    stream.emit(' second');
+    await jest.runAllTimersAsync();
+    stream.emit(' third');
+    await jest.runAllTimersAsync();
+
+    await expect(stream.close()).resolves.toMatchObject({ text: 'First second third' });
+    expect(client.conversations.createActivity).toHaveBeenCalledTimes(4);
+    expect(client.conversations.createActivity).toHaveBeenLastCalledWith(
+      'conversation-id', expect.objectContaining({ type: 'message', text: 'First second third' })
+    );
+  });
+
   test.each(errorCases)('send maps 403 message "%s" without retrying', async (message, expected) => {
     const stream = new HttpStream(client, ref, logger);
     const axiosError = new AxiosError('Forbidden', '403', undefined, undefined, {
@@ -629,10 +1523,14 @@ describe('HttpStream', () => {
     });
     client.conversations.createActivity.mockRejectedValue(axiosError);
 
-    await expect(stream['sendWithRetry']({ type: 'typing', text: 'hi' })).rejects.toHaveProperty(
+    const sending = stream['sendWithRetry']({ type: 'typing', text: 'hi' });
+    await expect(sending).rejects.toHaveProperty(
       'name',
       expected.name
     );
+    await sending.catch((error: TerminalStreamError) => {
+      expect(error.cause).toBe(axiosError);
+    });
     expect(client.conversations.createActivity).toHaveBeenCalledTimes(1);
     expect(stream.timedOut).toBe(expected === StreamTimedOutError);
     expect(stream.canceled).toBe(false);
@@ -649,9 +1547,13 @@ describe('HttpStream', () => {
     });
     client.conversations.createActivity.mockRejectedValue(axiosError);
 
-    await expect((stream as any).send({ type: 'typing', text: 'hi' })).rejects.toBeInstanceOf(
+    const sending = stream['send']({ type: 'typing', text: 'hi' });
+    await expect(sending).rejects.toBeInstanceOf(
       TerminalStreamError
     );
+    await sending.catch((error: TerminalStreamError) => {
+      expect(error.cause).toBe(axiosError);
+    });
   });
 
   test('final send timeout updates the original message in place', async () => {
@@ -781,7 +1683,7 @@ describe('HttpStream', () => {
     expect(firstResult).toBeDefined();
     expect(stream.closed).toBe(true);
 
-    // close() is idempotent until the next emit/update.
+    // Repeated close() calls do nothing until the next emit or update.
     const repeatedResult = await stream.close();
     expect(repeatedResult).toBe(firstResult);
     expect(stream.closed).toBe(true);

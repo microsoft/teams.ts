@@ -2,10 +2,13 @@
 
 A test application that demonstrates streaming functionality.
 
-- Send any message for the normal single-stream demo with suggested actions.
+- Send any message for the normal single-stream demo with a final Adaptive Card and suggested actions.
 - Send `simple-card` to send a minimal Adaptive Card outside the streaming flow.
 - Send `extended-markdown` to stream a release-status update where every delta sets `textFormat: 'extendedmarkdown'` — the task list and strikethrough render as they stream, which plain markdown can't do (validates PR #762).
-- Send `multi-stream` to test emitting an Adaptive Card as part of the first stream final message, finalizing with `close()`, and then reusing `ctx.stream` for another streamed response.
+- Send `multi-stream` to create two independent responses in sequence: the first uses default thread placement and includes a final Adaptive Card; the second uses `matchLevel`. Both are explicitly closed.
+- Send `concurrent-streams` to run the default stream and a created `matchLevel` stream together, explicitly closing both before the handler returns.
+
+In channels, both placements stay in the inbound post's thread. In a chat, `matchLevel` stays at the incoming message's level.
 
 ## Teams CLI
 

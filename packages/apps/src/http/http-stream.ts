@@ -29,6 +29,13 @@ import {
 } from '../types';
 import { promises } from '../utils';
 
+/** Ends the retry loop at once when a request's stream cycle is retired or finished; carries the last real failure. */
+class CycleEndedError extends Error {
+  constructor(readonly failure: unknown) {
+    super('stream cycle ended');
+  }
+}
+
 /**
  * HTTP-based streaming implementation for Microsoft Teams activities.
  *
@@ -63,6 +70,11 @@ export class HttpStream implements IStreamer {
   private _flushing: boolean = false;
   private _timedOut: boolean = false;
   private _retired: boolean = false;
+  private _retriedStart: boolean = false;
+  private _cycle = 0;
+  private _requestCycles = new WeakMap<object, number>();
+  private _firstRequestFailure?: { error: unknown };
+  private _pendingStart?: ITypingActivityInput;
   private readonly _totalTimeout = 30000; // 30 seconds
 
   /**
@@ -84,7 +96,7 @@ export class HttpStream implements IStreamer {
   /**
    * Whether the current streamed message has been finalized.
    *
-   * Closing is idempotent until the next emit or update reopens the stream.
+   * Calling close() again does nothing until the next emit() or update().
    */
   get closed(): boolean {
     return this._result !== undefined;
@@ -121,7 +133,7 @@ export class HttpStream implements IStreamer {
       | ITypingActivityInput
       | string
   ) {
-    // Emitting after close or a retired Plan cycle starts a fresh stream cycle.
+    // Emitting after close or a retired cycle starts a fresh stream cycle.
     if (this.closed || this._retired) {
       this._logger.debug('starting a new streamed message');
       this.resetForNextStream();
@@ -176,13 +188,24 @@ export class HttpStream implements IStreamer {
   }
 
   /**
-   * Close the stream by sending the final message.
+   * Finalize the current streamed response.
    * Waits for all queued activities to flush.
+   * HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
+   * Recognized streaming-timeout responses retain their existing recovery behavior.
+   * For other failures, such as network errors or HTTP 404, 429, or 5xx responses, the next emit() or update() tries again with the buffered response.
+   * If one of those other failures remains and the response still has no stream ID, close() makes one final start attempt using the retry policy.
+   * Overlapping close calls share that final start attempt.
+   * If that attempt fails, close() throws the latest error.
+   * At the 30-second deadline, close() throws a recorded start failure or otherwise returns undefined, without cancelling the request.
+   * If no failure is recorded by then, close() stops; a failure recorded later is retried by the next emit() or update() with the buffered response.
+   * Reporting a failed start discards its buffered content; subsequent closes do not resend or rethrow that failure.
+   * If the start request was still pending when close() reported its failure, a later success is not finalized; that message is left to the service's streaming timeout.
+   * The next emit() or update() starts a fresh response.
    * A Plan timeout or final Plan conflict discards the failed cycle and raises once.
    * Further closes return undefined until the next emit or update starts a fresh cycle.
    */
   async close() {
-    // Closing is idempotent until the next emit/update reopens the stream.
+    // Repeated close() calls do nothing until the next emit or update reopens the stream.
     if (this.closed) {
       this._logger.debug('already closed');
       return this._result;
@@ -193,23 +216,46 @@ export class HttpStream implements IStreamer {
       return;
     }
 
-    if (!this.index && !this.queue.length && !this._flushing) {
+    if (!this._firstRequestFailure && !this.index && !this.queue.length && !this._flushing) {
       this._logger.debug('closed with no content');
       return;
     }
 
     // Wait until all queued activities are flushed
     const start = Date.now();
+    const cycle = this._cycle;
 
     while (this.queue.length || !this.id || this._flushing) {
+      if (this._retired || cycle !== this._cycle) return;
+
+      if (this._firstRequestFailure && !this._flushing) {
+        if (!this.hasTerminalStartFailure() && !this._retriedStart) {
+          this._retriedStart = true;
+          // Keep the start attempt inside the polling loop's wait deadline.
+          void this.flush(true);
+          continue;
+        }
+        const { error } = this._firstRequestFailure;
+        this.resetCurrentStream();
+        this._retired = true;
+        throw error;
+      }
+
       if (Date.now() - start > this._totalTimeout) {
         this._logger.warn('Timeout while waiting for id and queue to flush');
+        const failure = this._firstRequestFailure;
+        if (failure) {
+          this.resetCurrentStream();
+          this._retired = true;
+          throw failure.error;
+        }
         return;
       }
       this._logger.debug('waiting for id to be set or queue to be empty');
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
 
+    if (cycle !== this._cycle) return;
     if (!this.id) {
       this._logger.warn('no stream id set, cannot close stream');
       return;
@@ -251,13 +297,14 @@ export class HttpStream implements IStreamer {
       try {
         res = await this.sendWithRetry(activity);
       } catch (err) {
-        if (err instanceof StreamTimedOutError) {
+        // A failure for a cycle that already finished never resets or retires the current cycle.
+        if (err instanceof StreamTimedOutError && cycle === this._cycle) {
           // The final streamed send tripped the 10-minute limit. Update the original
           // message in place with the buffered content: reuse the id and drop the
           // streamInfo entity + stream channel data so this routes to update, not create.
           res = await this.sendFinal();
         } else {
-          if (err instanceof PlanConflictStreamError && getPlanInfo(activity)) {
+          if (err instanceof PlanConflictStreamError && getPlanInfo(activity) && cycle === this._cycle) {
             this.resetCurrentStream();
             this._retired = true;
           }
@@ -266,16 +313,17 @@ export class HttpStream implements IStreamer {
       }
     }
 
-    this.events.emit('close', res);
-
     // Reset buffered message state; keep terminal status and the close result so
-    // repeated close() calls stay idempotent until the next emit/update.
+    // repeated close() calls do nothing until the next emit or update.
+    if (cycle !== this._cycle) return res;
+    this.startNextCycle();
     this.index = 0;
     this.id = undefined;
     this.text = '';
     this.channelData = {};
     this.finalActivity = undefined;
     this._result = res;
+    this.events.emit('close', res);
     this._logger.debug(res);
     return res;
   }
@@ -285,10 +333,26 @@ export class HttpStream implements IStreamer {
    * @param activity ActivityParams to send.
    */
   protected async sendWithRetry(activity: ActivityParams) {
-    return promises.retry(() => this.send(activity), {
-      logger: this._logger,
-      nonRetryable: [TerminalStreamError, PlanConflictStreamError],
-    });
+    const cycle = this._requestCycles.get(activity) ?? this._cycle;
+    this._requestCycles.set(activity, cycle);
+    let failure: { error: unknown } | undefined;
+    try {
+      return await promises.retry(async () => {
+        // Once the request's cycle is retired or finished, stop retrying and report the last failure.
+        if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
+        try {
+          return await this.send(activity);
+        } catch (error) {
+          failure = { error };
+          throw cycle === this._cycle ? error : new CycleEndedError(error);
+        }
+      }, {
+        logger: this._logger,
+        nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
+      });
+    } catch (err) {
+      throw err instanceof CycleEndedError ? err.failure : err;
+    }
   }
 
   /**
@@ -346,12 +410,16 @@ export class HttpStream implements IStreamer {
   /**
    * Flush queued activities.
    * Drains the entire queue in a single pass.
+   * @param retryStart Retry a failed response start even if its queued activities have already been drained.
    */
-  protected async flush() {
+  protected async flush(retryStart = false) {
     // if locked or no queue, return early
-    if (!this.queue.length || this._flushing) return;
+    if (this._flushing || this.hasTerminalStartFailure()) return;
+    if (!this.queue.length && !retryStart) return;
 
     this._flushing = true;
+    const cycle = this._cycle;
+    const informativeUpdates: ITypingActivityInput[] = [];
 
     try {
       if (this._timeout) {
@@ -359,7 +427,6 @@ export class HttpStream implements IStreamer {
         this._timeout = undefined;
       }
 
-      const informativeUpdates: ITypingActivityInput[] = [];
       const startLength = this.queue.length;
 
       while (this.queue.length) {
@@ -390,10 +457,14 @@ export class HttpStream implements IStreamer {
         }
       }
 
-      if (startLength === 0) return;
+      if (startLength === 0 && !retryStart) return;
 
       // Once the stream has timed out, stop sending chunks for this cycle.
       if (this._timedOut) return;
+
+      if (retryStart && !this.id && !informativeUpdates.length && this._pendingStart?.channelData?.streamType === 'informative') {
+        informativeUpdates.push(structuredClone(this._pendingStart));
+      }
 
       // Streamed text chunks use last-emitted-message-wins for textFormat (same as
       // attachments/entities/etc.), so they render like the final message.
@@ -409,6 +480,7 @@ export class HttpStream implements IStreamer {
           activity.withTextFormat(informativeUpdate.textFormat);
         }
         await this.pushStreamChunk(activity);
+        if (cycle !== this._cycle) return;
       }
 
       if (this.text) {
@@ -417,6 +489,7 @@ export class HttpStream implements IStreamer {
           activity.withTextFormat(textFormat);
         }
         await this.pushStreamChunk(activity);
+        if (cycle !== this._cycle) return;
       }
 
       // Schedule another flush if queue is not empty
@@ -424,9 +497,15 @@ export class HttpStream implements IStreamer {
         this._timeout = setTimeout(this.flush.bind(this), 500);
       }
     } catch (err) {
+      if (cycle === this._cycle && !this.id) {
+        this._firstRequestFailure = { error: err };
+        const latest = informativeUpdates.at(-1);
+        // Keep only what the close-time replay reads; the update can carry values that cannot be cloned.
+        if (latest) this._pendingStart = { type: 'typing', text: latest.text, textFormat: latest.textFormat, channelData: { streamType: latest.channelData?.streamType } };
+      }
       this._logger.error(err, 'flush failed');
     } finally {
-      this._flushing = false;
+      if (cycle === this._cycle) this._flushing = false;
     }
   }
 
@@ -435,6 +514,10 @@ export class HttpStream implements IStreamer {
    * @param activity Typing activity input to send.
    */
   protected async pushStreamChunk(activity: ITypingActivityInput) {
+    const cycle = this._cycle;
+    if (!this.id) {
+      this._pendingStart = structuredClone(activity);
+    }
     if (this.id) {
       activity.id = this.id;
     }
@@ -471,19 +554,28 @@ export class HttpStream implements IStreamer {
       // A timed-out chunk is swallowed here; close() sends the buffered content as a
       // plain message once the stream has been marked timed out.
       if (err instanceof StreamTimedOutError) {
+        if (cycle !== this._cycle) return;
+        this._firstRequestFailure = undefined;
+        this._pendingStart = undefined;
         return;
       }
       throw err;
     }
-    this.events.emit('chunk', res);
+    // A response for a retired or finished cycle never changes the current cycle.
+    if (cycle !== this._cycle) return;
     this.index++;
     if (!this.id) {
       this.id = res.id;
     }
+    if (this.id) {
+      this._firstRequestFailure = undefined;
+      this._pendingStart = undefined;
+    }
+    this.events.emit('chunk', res);
   }
 
   /**
-   * Creates the first message of the stream as a reply in the reply chain (thread).
+   * Sends every stream request to the reply chain (thread) when the conversation type is present and not `channel`; in a channel, or when the conversation type is missing, sends only the first request.
    * In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number, creates the message in the inbound conversation instead.
    * Any other error is thrown, including a 404 outside a channel.
    */
@@ -511,6 +603,7 @@ export class HttpStream implements IStreamer {
    * @param activity ActivityParams to send.
    */
   protected async send(activity: ActivityParams) {
+    const cycle = this._requestCycles.get(activity) ?? this._cycle;
     const params = toActivityParams(activity);
     const payload = {
       ...params,
@@ -530,7 +623,9 @@ export class HttpStream implements IStreamer {
         return { ...payload, ...res };
       }
 
-      if (this.replyChain && !payload.id) {
+      // Later requests stay in the reply chain in a chat; a channel or a missing conversation type sends only the first request there.
+      const conversationType = this.ref.conversation?.conversationType;
+      if (this.replyChain && (!payload.id || (!!conversationType && conversationType !== 'channel'))) {
         return await this.createInReplyChain(this.replyChain, payload);
       }
 
@@ -545,37 +640,65 @@ export class HttpStream implements IStreamer {
         throw new PlanConflictStreamError(err);
       }
 
+      // HTTP 400 is terminal only for the request that starts the stream; later requests keep the default retries.
+      if (err?.response?.status === 400 && !payload.id) {
+        const bodyMessage = err.response.data?.error?.message;
+        const message: string = typeof bodyMessage === 'string' ? bodyMessage : err.message;
+        this._logger.warn(`Teams returned a streaming error: ${message}`);
+        throw new TerminalStreamError(message, { cause: err });
+      }
+
       // Various error codes are used for streaming.
       // https://learn.microsoft.com/en-us/microsoftteams/platform/bots/streaming-ux?tabs=csharp#error-codes
       if (err?.response?.status === 403) {
-        const message: string = err?.response?.data?.error?.message ?? '';
+        const bodyMessage = err.response?.data?.error?.message;
+        const message: string = typeof bodyMessage === 'string' ? bodyMessage : '';
         const normalized = message.toLowerCase();
 
         if (normalized.includes('exceeded streaming time')) {
-          this._timedOut = true;
+          if (cycle === this._cycle) this._timedOut = true;
           this._logger.warn(
             'The bot failed to complete the streaming process within the time limit of ten minutes from the first informative or content chunk.'
           );
-          throw new StreamTimedOutError(message);
+          throw new StreamTimedOutError(message, { cause: err });
         } else if (normalized.includes('not allowed') && !normalized.includes('completed streamed message')) {
           this._logger.warn('The streaming API isn\'t allowed for the user or bot.');
-          throw new StreamNotAllowedError(message);
+          throw new StreamNotAllowedError(message, { cause: err });
         }
 
         this._logger.warn(`Teams returned a streaming error: ${message}`);
-        throw new TerminalStreamError(message);
+        throw new TerminalStreamError(message, { cause: err });
       }
       throw err;
     }
   }
 
+  private hasTerminalStartFailure(): boolean {
+    const error = this._firstRequestFailure?.error;
+    return error instanceof TerminalStreamError || error instanceof PlanConflictStreamError;
+  }
+
+  /**
+   * Ends the current cycle: responses still in flight for it become stale, and its flush lock, pending flush timer and queue are released.
+   */
+  private startNextCycle() {
+    this._cycle++;
+    this._flushing = false;
+    if (this._timeout) clearTimeout(this._timeout);
+    this._timeout = undefined;
+    this.queue = [];
+  }
+
   private resetCurrentStream() {
+    this.startNextCycle();
+    this._firstRequestFailure = undefined;
+    this._retriedStart = false;
+    this._pendingStart = undefined;
     this._retired = false;
     this.index = 0;
     this.id = undefined;
     this.text = '';
     this.channelData = {};
     this.finalActivity = undefined;
-    this.queue = [];
   }
 }

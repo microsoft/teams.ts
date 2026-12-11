@@ -41,7 +41,7 @@ import { Router } from './router';
 import type { Route } from './router/route';
 import { IRoutes } from './routes';
 import { TurnStateLoader } from './state';
-import { IActivitySender, IPlugin, ReplyMode, RouteHandler } from './types';
+import { IActivitySender, IPlugin, IStreamer, ReplyMode, RouteHandler } from './types';
 import { PluginAdditionalContext } from './types/app-routing';
 import { extractTenantId } from './utils';
 
@@ -358,13 +358,21 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
         return plan;
       };
 
-      context.stream.events.on('chunk', (activity) => {
-        this.notifyActivitySent({ ...ref, activity });
-      });
-
-      context.stream.events.on('close', (activity) => {
-        this.notifyActivitySent({ ...ref, activity });
-      });
+      const subscribeToStream = (stream: IStreamer) => {
+        stream.events.on('chunk', (activity) => {
+          this.notifyActivitySent({ ...ref, activity });
+        });
+        stream.events.on('close', (activity) => {
+          this.notifyActivitySent({ ...ref, activity });
+        });
+      };
+      subscribeToStream(context.stream);
+      const createStream = context.stream.create.bind(context.stream);
+      context.stream.create = (options) => {
+        const stream = createStream(options);
+        subscribeToStream(stream);
+        return stream;
+      };
 
       const response = await this.executeTurnLifecycle(
         context,

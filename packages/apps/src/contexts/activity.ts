@@ -18,13 +18,14 @@ import {
 import { EventEmitter, Client as HttpClient, ILogger, IStorage } from '@microsoft/teams.common';
 
 import { ApiClient, GraphClient } from '../api';
+import { ContextStreamer } from '../context-streamer';
 import { BotApiCredential, GraphCredential, SharePointCredential } from '../files/download';
 import { FilesAccessor } from '../files/files-accessor';
 import { IFilesAccessor } from '../files/types';
 import { OAuthSignInOptions, startOAuthSignIn } from '../oauth';
 import { Plan } from '../plan';
 import { TurnStateContainer } from '../state';
-import { IStreamer, ReplyMode, ReplyOptions } from '../types';
+import { IContextStreamer, IStreamer, ReplyMode, ReplyOptions, StreamPlacement } from '../types';
 import { IActivitySender } from '../types/plugin/sender';
 
 /**
@@ -200,13 +201,19 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
   /**
    * a stream that can emit activity chunks
    *
-   * The first message of the stream goes to the reply chain (thread) where `send` would place a response.
-   * In a chat the stream starts in the thread when the inbound activity is in a thread, and at top level otherwise.
+   * The default stream uses thread placement independently of the app's replyMode.
+   * In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
    * In a channel the stream starts in the reply chain of the inbound message.
    * In a channel, when the service answers HTTP 404, the first message of the stream is created in the inbound conversation instead.
    * Without `channelData.replyChain.id` the stream is not placed in a reply chain.
+   * The SDK closes the default stream after the handler returns normally.
+   * If that close fails, the app reports the error and the turn returns HTTP 500.
+   * Await `ctx.stream.close()` inside the handler to catch a rejected start.
+   * Use `create({ placement: 'matchLevel' })` to select an independent stream at the inbound level.
+   * Created streams are caller-managed and are not automatically closed when the handler returns.
+   * The default stream's methods, getters, and public events do not include created streams.
    */
-  stream: IStreamer;
+  stream: IContextStreamer;
 
   /**
    * the uploaded files on the current inbound activity, i.e. `contentType: file.download.info` subset of `activity.attachments`, plus images pasted inline, mapped to `IncomingFile`. See {@link IFilesAccessor}.
@@ -215,8 +222,9 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
 
   /**
    * Get the Plan bound to this inbound activity. Use new Plan(options) for a saved prompt.
-   * In a chat thread, a standalone `complete()` is posted to the reply chain, as `ctx.send` does.
-   * Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+   * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
+   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.
    * Diagnostic: ExperimentalTeamsPlan
@@ -400,7 +408,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
    */
   storage!: IStorage;
   state?: TurnStateContainer;
-  stream!: IStreamer;
+  stream!: IContextStreamer;
   files!: IFilesAccessor;
   isSignedIn?: boolean;
   connectionName: string;
@@ -476,18 +484,16 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
     this.getOAuthConnectionStatus = getOAuthConnectionStatus;
     this.replyMode = replyMode;
     this.next = next;
-    const placement = this.getInboundReplyChainPlacement();
-    this.stream = activitySender.createStream(
-      value.ref,
-      placement
-        ? {
-            replyChain: {
-              chatOrChannelId: placement.chatOrChannelId,
-              replyChainId: placement.replyChainId,
-            },
-          }
-        : undefined
-    );
+    const createStream = (placement: StreamPlacement): IStreamer => {
+      const resolved = this.getInboundReplyChainPlacement({ useOriginAsRoot: placement === 'thread' });
+      return activitySender.createStream(
+        value.ref,
+        resolved
+          ? { replyChain: { chatOrChannelId: resolved.chatOrChannelId, replyChainId: resolved.replyChainId } }
+          : undefined
+      );
+    };
+    this.stream = new ContextStreamer(createStream('thread'), createStream);
     this.connectionName = value.connectionName;
     this.files = new FilesAccessor(
       this.activity,
@@ -502,15 +508,16 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
 
   /**
    * Get the Plan bound to this inbound activity, scoping its client on first access.
-   * In a chat thread, a standalone `complete()` is posted to the reply chain, as `ctx.send` does.
-   * Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+   * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
+   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.
    * Diagnostic: ExperimentalTeamsPlan
    */
   plan(): Plan {
     if (!this._plan) {
-      const placement = this.getInboundReplyChainPlacement();
+      const placement = this.getInboundReplyChainPlacement({ useOriginAsRoot: true });
       this._plan = new Plan({
         conversationId: this.ref.conversation.id,
         replyToId: this.activity.id,
