@@ -15,11 +15,11 @@ const EXPIRED_DOWNLOAD_URL = `https://contoso.sharepoint.com/personal/a/_layouts
 
 /** Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred. */
 function recordingFetch(responses: Array<{ status: number; body?: string }>) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; headers?: Record<string, string> }> = [];
   let i = 0;
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], headers: init?.headers });
     const next = responses[Math.min(i++, responses.length - 1)];
     return new Response(next.status === 200 ? (next.body ?? 'bytes') : (next.body ?? null), {
       status: next.status,
@@ -81,6 +81,23 @@ describe('graphShare fetch path', () => {
     await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
 
     expect(calls[0].authorization).toBe('Bearer agent-token');
+  });
+
+  it('asks Graph to redeem the link and return the bytes directly, in one Prefer header', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer agent-token', Prefer: 'redeemSharingLink, useGraphUrl' });
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch });
+
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
 
   it('reports a credential failure before making any request when the token resolves empty', async () => {

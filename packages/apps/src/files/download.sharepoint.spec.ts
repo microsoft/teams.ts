@@ -49,10 +49,10 @@ const SP_TOKEN = `e30.${Buffer.from(JSON.stringify({ aud: '00000003-0000-0ff1-ce
 
 /** Records every request the dispatcher makes, so the number of requests and the header each one carried are observable. */
 function recordingFetch(status = 200) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; prefer?: string }> = [];
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], prefer: init?.headers?.['Prefer'] });
     return new Response(status === 200 ? 'bytes' : null, { status });
   };
 
@@ -167,6 +167,7 @@ describe('personal download URL with a SharePoint credential', () => {
 
     expect(token).toHaveBeenCalledWith(SCOPE, 'file-tenant');
     expect(calls).toEqual([{ url: DOWNLOAD_URL, authorization: `Bearer ${SP_TOKEN}` }]);
+    expect(calls[0].prefer).toBeUndefined();
     expect(debug).toContain(`sending an app-only SharePoint token for '${SCOPE}'`);
   });
 
