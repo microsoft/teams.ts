@@ -1,4 +1,11 @@
+import { createServer as createHttpServer, type Server } from 'http';
+import { createServer, type AddressInfo } from 'net';
+import { inspect } from 'util';
+
+import { isCancel } from 'axios';
+
 import { ConversationType } from '@microsoft/teams.api';
+import { Client as HttpClient } from '@microsoft/teams.common';
 
 import { openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
@@ -579,5 +586,127 @@ describe('a Graph error body', () => {
       openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential })
     ).rejects.toMatchObject({ details: expect.stringMatching(/\.\.\.$/) });
   });
+});
 
+describe('an agentic user Graph read that fails in the HTTP client', () => {
+  async function listening(server: Server | ReturnType<typeof createServer>): Promise<string> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  function readAs(baseUrlRoot: string, signal?: AbortSignal) {
+    return openFileStream(target({ contentUrl: CONTENT_URL }), {
+      httpClient: new HttpClient(),
+      signal,
+      credential: { actor: 'agenticUser', token: async () => 'agent-token', baseUrlRoot },
+    });
+  }
+
+  function expectNothingSecretPrinted(error: unknown, baseUrlRoot: string) {
+    const url = `${baseUrlRoot}/v1.0/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`;
+    // Still readable, so a caller can inspect what was requested.
+    expect((error as { config?: { url?: string } }).config?.url).toBe(url);
+    expect((error as { request?: unknown }).request).toBeDefined();
+    for (const printed of [
+      JSON.stringify(error),
+      inspect(error, { depth: null }),
+      JSON.stringify((error as { toJSON?: () => unknown }).toJSON?.()),
+      (error as Error).message,
+    ]) {
+      expect(printed).not.toContain('agent-token');
+      expect(printed).not.toContain(encodeSharingUrl(CONTENT_URL));
+      expect(printed).not.toContain(CONTENT_URL);
+      expect(printed).not.toContain('HOPSECRET');
+    }
+  }
+
+  it('prints neither the token nor the address when the request gets no response', async () => {
+    const server = createServer((socket) => socket.destroy());
+    const root = await listening(server);
+
+    try {
+      const error = await readAs(root).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ isAxiosError: true, code: 'ECONNRESET' });
+      expectNothingSecretPrinted(error, root);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('prints neither the token nor the address when the caller aborts before the response', async () => {
+    const controller = new AbortController();
+    const server = createHttpServer(() => controller.abort());
+    const root = await listening(server);
+
+    try {
+      const error = await readAs(root, controller.signal).catch((err: unknown) => err);
+
+      expect(isCancel(error)).toBe(true);
+      expectNothingSecretPrinted(error, root);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it('prints neither the token nor the address when a redirect to http is refused', async () => {
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(302, { location: 'http://storage.example/bytes' });
+      res.end();
+    });
+    const root = await listening(server);
+
+    try {
+      const error = await readAs(root).catch((err: unknown) => err);
+
+      expect(String((error as Error).message)).toMatch(/must use https/);
+      expectNothingSecretPrinted(error, root);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('prints neither the token nor the address when the request fails on an https redirect hop', async () => {
+    const hop = createServer((socket) => socket.destroy());
+    const hopRoot = await listening(hop);
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(302, { location: `${hopRoot.replace('http:', 'https:')}/sites/a/download.aspx?tempauth=HOPSECRET` });
+      res.end();
+    });
+    const root = await listening(server);
+
+    try {
+      const error = await readAs(root).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ isAxiosError: true, code: 'ECONNRESET' });
+      expectNothingSecretPrinted(error, root);
+    } finally {
+      server.close();
+      hop.close();
+    }
+  });
+
+  it('prints neither the token nor the address when the caller aborts while the body is read', async () => {
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-length': '100' });
+      res.write('partial');
+    });
+    const root = await listening(server);
+    const controller = new AbortController();
+
+    try {
+      const { stream } = await readAs(root, controller.signal);
+      const reader = stream.getReader();
+      await reader.read();
+      controller.abort();
+      const error = await reader.read().catch((err: unknown) => err);
+
+      expect(isCancel(error)).toBe(true);
+      expectNothingSecretPrinted(error, root);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
 });

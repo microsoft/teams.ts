@@ -520,9 +520,6 @@ async function fetchPersonalFile(
       : APP_FILES_DOWNLOAD_ERROR_REASON.network;
     span.setAttributes(attributes);
     recordTeamsBotFilesDownloadRequest(attributes);
-    if (bearer) {
-      hideSentToken(err);
-    }
     throw err;
   }
 
@@ -1033,14 +1030,24 @@ function throwIfCancelled(signal?: AbortSignal): void {
 }
 
 /**
- * Hide the SharePoint token in an error the HTTP client threw for a request that carried it, so logging or serializing the error doesn't print the token. The error is otherwise left as the client threw it.
+ * Leave the request's URL, its `Authorization` header and the request object out of an error the HTTP client threw for a file request when the error is logged or serialized.
+ * `Authorization` is removed from the error's config, and the URL and request object stay readable on it.
+ * The error is otherwise left as the client threw it.
  */
-function hideSentToken(err: unknown): void {
+function hideRequestDetails(err: unknown): void {
   if (!err || typeof err !== 'object') {
     return;
   }
 
-  const headers = (err as { config?: { headers?: unknown } }).config?.headers;
+  const config = (err as { config?: unknown }).config;
+  if (config && typeof config === 'object') {
+    const url = Object.getOwnPropertyDescriptor(config, 'url');
+    if (url?.enumerable && url.configurable) {
+      Object.defineProperty(config, 'url', { ...url, enumerable: false });
+    }
+  }
+
+  const headers = (config as { headers?: unknown } | undefined)?.headers;
   if (headers && typeof headers === 'object') {
     for (const name of Object.keys(headers)) {
       if (name.toLowerCase() === 'authorization') {
@@ -1064,38 +1071,42 @@ async function requestViaHttpClient(
   headers?: Record<string, string>
 ): Promise<TransportResponse> {
   const originalHost = new URL(url).host.toLowerCase();
-  const response = await client.get<Readable>(url, {
-    responseType: 'stream',
-    signal,
-    // Send only `bearer`, or nothing. The shared client's own token must not ride along to file storage. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
-    token: () => bearer,
-    headers: { ...headers, Authorization: bearer ? `Bearer ${bearer}` : undefined },
-    // We map 401/403 onto typed errors ourselves, so keep axios from throwing first.
-    validateStatus: () => true,
-    // Storage answers with a 302 to the host actually holding the bytes, so redirects have to be followed. They must not be followed *down* to plaintext: an `https` to `http` hop would put the file's bytes on the wire in the clear.
-    beforeRedirect: (redirect: Record<string, any>) => {
-      if (redirect.protocol !== 'https:') {
-        throw new Error(
-          `cannot download file: a redirect destination must use https, got "${redirect.protocol}//${redirect.host ?? redirect.hostname}". The file's bytes would cross that hop in the clear.`
-        );
-      }
+  let response: Awaited<ReturnType<typeof client.get<Readable>>>;
+  try {
+    response = await client.get<Readable>(url, {
+      responseType: 'stream',
+      signal,
+      // Send only `bearer`, or nothing. The shared client's own token must not ride along to file storage. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
+      token: () => bearer,
+      headers: { ...headers, Authorization: bearer ? `Bearer ${bearer}` : undefined },
+      // We map 401/403 onto typed errors ourselves, so keep axios from throwing first.
+      validateStatus: () => true,
+      // Storage answers with a 302 to the host actually holding the bytes, so redirects have to be followed. They must not be followed *down* to plaintext: an `https` to `http` hop would put the file's bytes on the wire in the clear.
+      beforeRedirect: (redirect: Record<string, any>) => {
+        if (redirect.protocol !== 'https:') {
+          throw new Error(
+            `cannot download file: a redirect destination must use https, got "${redirect.protocol}//${redirect.host ?? redirect.hostname}". The file's bytes would cross that hop in the clear.`
+          );
+        }
 
-      // The redirect follower keeps `Authorization` on a hop to a subdomain, so the token is dropped here whenever the host changes.
-      if (String(redirect.host ?? redirect.hostname ?? '').toLowerCase() !== originalHost) {
-        for (const name of Object.keys(redirect.headers ?? {})) {
-          if (name.toLowerCase() === 'authorization') {
-            delete redirect.headers[name];
+        // The redirect follower keeps `Authorization` on a hop to a subdomain, so the token is dropped here whenever the host changes.
+        if (String(redirect.host ?? redirect.hostname ?? '').toLowerCase() !== originalHost) {
+          for (const name of Object.keys(redirect.headers ?? {})) {
+            if (name.toLowerCase() === 'authorization') {
+              delete redirect.headers[name];
+            }
           }
         }
-      }
-    },
-  });
+      },
+    });
+  } catch (err) {
+    hideRequestDetails(err);
+    throw err;
+  }
 
   const body: Readable | undefined = response.data;
-  if (bearer) {
-    // Aborting after the headers fails the body with the client's own error, which still carries the request's headers.
-    body?.on('error', hideSentToken);
-  }
+  // Aborting after the headers fails the body with the client's own error, which still carries the request's headers.
+  body?.on('error', hideRequestDetails);
   const contentTypeHeader = response.headers?.['content-type'];
   const retryAfterHeader = response.headers?.['retry-after'];
 
