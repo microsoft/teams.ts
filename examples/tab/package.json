@@ -21,7 +21,7 @@
     "build:client": "npx vite build --outDir dist/client"
   },
   "dependencies": {
-    "@microsoft/teams-js": "^2.59.0",
+    "@microsoft/teams-js": "^2.60.0",
     "@microsoft/teams.apps": "*",
     "@microsoft/teams.client": "*",
     "@microsoft/teams.common": "*",
@@ -32,13 +32,13 @@
   "devDependencies": {
     "@microsoft/teams.config": "*",
     "@types/node": "^26.6.11",
-    "@vitejs/plugin-react": "^6.3.0",
-    "concurrently": "^10.0.7",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
     "dotenv": "^18.0.10",
     "rimraf": "^6.1.4",
     "tsup": "^8.4.0",
     "tsx": "^4.23.15",
     "typescript": "^5.4.5",
-    "vite": "^8.4.0"
+    "vite": "^8.4.1"
   }
 }
