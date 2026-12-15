@@ -681,8 +681,11 @@ async function openGraphFileStream(
 
   if (response.status === 401 || response.status === 403) {
     // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-    const details = extractServiceError(await response.readText());
-    const error = new FileAccessError(response.status, actor, details);
+    const body = await response.readText();
+    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access error.
+    throwIfCancelled(options?.signal);
+    const details = extractServiceError(body);
+    const error = new FileAccessError(response.status, actor, details, { errorCode: extractServiceErrorCode(body) });
     if (response.status === 401 && answeredByAnotherHost(url, response.finalUrl)) {
       // Graph redirected the read, and the host it redirected to refused it.
       error.message = 'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs' +

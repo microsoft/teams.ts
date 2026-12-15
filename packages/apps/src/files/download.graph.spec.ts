@@ -1032,3 +1032,54 @@ describe('an agentic user\'s file read by its sharing link', () => {
     });
   });
 });
+
+describe('an agentic user\'s read refused with a 401 or 403', () => {
+  it('carries the service\'s error code', async () => {
+    const fetch: FileFetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'accessDenied', message: 'Access denied' } }), { status: 403, headers: { 'content-type': 'application/json' } });
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileAccessError);
+    expect(error).toMatchObject({ status: 403, errorCode: 'accessDenied', details: 'accessDenied: Access denied' });
+  });
+
+  it('surfaces the caller\'s cancel, not an access error, when the caller aborts while the error body is read', async () => {
+    const controller = new AbortController();
+    const fetch: FileFetch = async () => {
+      controller.abort();
+      return new Response(JSON.stringify({ error: { code: 'accessDenied' } }), { status: 403 });
+    };
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+      fetch,
+      signal: controller.signal,
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+  });
+
+  it('surfaces the caller\'s cancel through the HTTP client too', async () => {
+    const controller = new AbortController();
+    const client = {
+      get: async () => {
+        controller.abort();
+        return {
+          status: 403,
+          statusText: 'Forbidden',
+          data: Readable.from([Buffer.from('{"error":{"code":"accessDenied"}}')]),
+          headers: { 'content-type': 'application/json' },
+        };
+      },
+    } as unknown as HttpClient;
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+      httpClient: client,
+      signal: controller.signal,
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+  });
+});
