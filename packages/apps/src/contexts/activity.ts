@@ -223,7 +223,7 @@ export interface IBaseActivityContext<T extends Activity = Activity, TExtraCtx e
   /**
    * Get the Plan bound to this inbound activity. Use new Plan(options) for a saved prompt.
    * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
-   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * Typing updates and completions in a channel use the conversation. Plans aren't supported for targeted prompts.
    * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.
@@ -509,7 +509,7 @@ export class ActivityContext<T extends Activity = Activity, TExtraCtx extends {}
   /**
    * Get the Plan bound to this inbound activity, scoping its client on first access.
    * In a chat, a standalone `complete()` is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
-   * Typing updates, completions in a channel, and targeted prompts use the conversation.
+   * Typing updates and completions in a channel use the conversation. Plans aren't supported for targeted prompts.
    * To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
    *
    * @experimental This API is in preview and may change in the future.

@@ -159,10 +159,10 @@ export class HttpStream implements IStreamer {
   }
 
   /**
-   * Send a typing/status update without adding to the main text.
-   * @param text Status text (ex. "Thinking...")
-   * @param textFormat Format of `text` (ex. `'extendedmarkdown'`). Omit or pass `null`
-   * to use the Teams default (`'markdown'`).
+   * send informative updates before emitting (ex. "Thinking...")
+   * @param text the status text to send
+   * @param textFormat format of `text` (ex. `'extendedmarkdown'`); omit or pass `null`
+   * to use the Teams default (`'markdown'`)
    */
   update(text: string, textFormat?: TextFormat | null) {
     this.emit({

@@ -11,7 +11,7 @@ import {
 import { EventEmitter } from '@microsoft/teams.common';
 
 /**
- * Reply chain (thread) of a chat that a Plan completion is posted to, as for `ctx.send`.
+ * Reply chain (thread) of a chat that a Plan completion is posted to.
  * `chatOrChannelId` is `channelData.chat.id` and `replyChainId` is `channelData.replyChain.id`.
  *
  * @experimental This API is in preview and may change in the future.
@@ -36,7 +36,7 @@ export type PlanOptions = {
   /** Original prompt activity ID, not a later event, answer, or stream ID. */
   readonly replyToId: string;
   /**
-   * Reply chain (thread) of a chat that the completion is posted to, as for `ctx.send`.
+   * Reply chain (thread) of a chat that the completion is posted to.
    * `chatOrChannelId` is `channelData.chat.id` and `replyChainId` is `channelData.replyChain.id`.
    * Omit it in a channel, where `conversationId` already identifies the thread, or to post the completion at the top level.
    */
