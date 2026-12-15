@@ -43,7 +43,7 @@ import {
   InlineImageAccessError,
   InlineImageTransformationError,
 } from './errors';
-import { buildDriveItemContentUrl } from './graph-share';
+import { buildDriveItemContentUrl, encodeSharingUrl } from './graph-share';
 import { AttachmentStyle } from './types';
 
 /**
@@ -189,14 +189,16 @@ export type FileFetch = (
 export type FileFetchTarget = {
   /** Conversation scope. */
   scope: ConversationType;
-  /** Short-lived download URL (personal scope). */
+  /** Short-lived download URL (personal scope), or on an agentic user's turn the file's sharing link. */
   downloadUrl?: string;
   /**
    * The tenant to acquire the SharePoint token for `downloadUrl` in, from the attachment. When absent, {@link SharePointCredential.conversationTenantId} is used.
+   * On an agentic user's turn, a card that names a tenant is a bot's file card.
    */
   tenantId?: string;
   /**
-   * Browsable URL to the item, used to read it through Graph on an agentic user's turn.
+   * Browsable URL to the item.
+   * Required on an agentic user's turn: it's read through Graph when there's no sharing link, and after a link read that fails with 400, 403 or 404.
    */
   contentUrl?: string;
   /** MIME type reported by the incoming file, used as a fallback when the response omits one. */
@@ -370,6 +372,8 @@ type TransportResponse = {
   contentType?: string;
   /** The `Retry-After` header's value, when the response had one. */
   retryAfter?: string;
+  /** The URL that answered, after any redirects, when the transport reports it. */
+  finalUrl?: string;
   stream?: ReadableStream<Uint8Array>;
   /** Releases the underlying socket for responses whose body we are not going to read. */
   discard: () => void;
@@ -389,7 +393,7 @@ export function isAgenticUserScopeSupported(scope: ConversationType): boolean {
 /**
  * Open a byte stream for an inbound file. The turn's identity picks the route, so every scope's receive path extends this one place rather than branching in callers.
  *
- * On an agentic user's turn, a file is read as that user through Graph via its `contentUrl`, in `personal`, `groupChat` and `channel`. On any other turn, a `personal` file is read from its `downloadUrl`. Everything else throws {@link FileScopeNotSupportedError}.
+ * On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and otherwise by its `contentUrl`, in `personal`, `groupChat` and `channel`. On any other turn, a `personal` file is read from its `downloadUrl`. Everything else throws {@link FileScopeNotSupportedError}.
  */
 export async function openFileStream(
   target: FileFetchTarget,
@@ -412,7 +416,7 @@ export async function openFileStream(
 }
 
 /**
- * Read a file on an agentic user's turn, through Graph via its `contentUrl`, as the agentic user.
+ * Read a file on an agentic user's turn, through Graph by its sharing link or its `contentUrl`, as the agentic user.
  *
  * The bot's SharePoint token is never requested or sent.
  */
@@ -428,7 +432,27 @@ async function openAgenticFileStream(
     throw new Error('cannot download file: no content URL is available');
   }
 
-  return openGraphFileStream(target, target.contentUrl, options);
+  const link = sharingLinkOf(target);
+  return openGraphFileStream(target, link ?? target.contentUrl, options, link !== undefined);
+}
+
+/** Trims ASCII whitespace only: space, tab, line feed, vertical tab, form feed and carriage return. */
+function trimAsciiWhitespace(value: string): string {
+  return value.replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, '');
+}
+
+/**
+ * The sharing link an agentic user's file is read by, or `undefined` when the card has none.
+ * The card's `downloadUrl` is a sharing link when, after trimming, it starts with `https://` in any letter case.
+ * A card that names a tenant is a bot's file card, whose `downloadUrl` is not a sharing link.
+ */
+function sharingLinkOf(target: FileFetchTarget): string | undefined {
+  if (target.tenantId && trimAsciiWhitespace(target.tenantId)) {
+    return undefined;
+  }
+
+  const link = target.downloadUrl ? trimAsciiWhitespace(target.downloadUrl) : '';
+  return /^https:\/\//i.test(link) ? link : undefined;
 }
 
 async function openPersonalFileStream(
@@ -629,7 +653,8 @@ function downloadReasonAttribute(reason: FileDownloadReason): string {
 async function openGraphFileStream(
   target: FileFetchTarget,
   sharingUrl: string,
-  options?: OpenFileStreamOptions
+  options?: OpenFileStreamOptions,
+  isSharingLink = false
 ): Promise<OpenedFileStream> {
   const actor = options?.credential?.actor;
   const { token, failure, unexpectedActivity } = await tryResolveToken(options);
@@ -656,7 +681,16 @@ async function openGraphFileStream(
 
   if (response.status === 401 || response.status === 403) {
     // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-    throw new FileAccessError(response.status, actor, extractServiceError(await response.readText()));
+    const details = extractServiceError(await response.readText());
+    const error = new FileAccessError(response.status, actor, details);
+    if (response.status === 401 && answeredByAnotherHost(url, response.finalUrl)) {
+      // Graph redirected the read, and the host it redirected to refused it.
+      error.message = 'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs' +
+        (details ? ` (service said: ${details})` : '');
+      // The stack's first line was written with the old message.
+      Error.captureStackTrace?.(error, openGraphFileStream);
+    }
+    throw error;
   }
 
   if (!response.ok || !response.stream) {
@@ -672,7 +706,21 @@ async function openGraphFileStream(
   }
 
   const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
-  return { stream: response.stream, sourceUrl: url, contentType };
+  const sourceUrl = isSharingLink ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
+  return { stream: response.stream, sourceUrl, contentType };
+}
+
+/** Whether a response came from a different host than the one requested. An unknown final URL counts as the same host. */
+function answeredByAnotherHost(requested: string, answered?: string): boolean {
+  if (!answered) {
+    return false;
+  }
+
+  try {
+    return new URL(answered).host.toLowerCase() !== new URL(requested).host.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1120,6 +1168,7 @@ async function requestViaHttpClient(
     ok: response.status >= 200 && response.status < 300,
     contentType: typeof contentTypeHeader === 'string' ? contentTypeHeader : undefined,
     retryAfter: typeof retryAfterHeader === 'string' && retryAfterHeader.trim() ? retryAfterHeader.trim() : undefined,
+    finalUrl: (response.request as { res?: { responseUrl?: string } } | undefined)?.res?.responseUrl,
     // `packages/apps` is Node-only, so adapting Node's `Readable` to a web `ReadableStream` is safe here.
     stream: body ? (Readable.toWeb(body) as unknown as ReadableStream<Uint8Array>) : undefined,
     discard: () => body?.destroy(),
@@ -1134,6 +1183,7 @@ function fromFetchResponse(response: Response): TransportResponse {
     status: response.status,
     statusText: response.statusText,
     ok: response.ok,
+    finalUrl: response.url || undefined,
     contentType: response.headers.get('content-type') ?? undefined,
     retryAfter: retryAfter || undefined,
     stream: response.body ?? undefined,

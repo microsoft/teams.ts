@@ -1,5 +1,6 @@
 import { createServer as createHttpServer, type Server } from 'http';
 import { createServer, type AddressInfo } from 'net';
+import { Readable } from 'stream';
 import { inspect } from 'util';
 
 import { isCancel } from 'axios';
@@ -7,7 +8,7 @@ import { isCancel } from 'axios';
 import { ConversationType } from '@microsoft/teams.api';
 import { Client as HttpClient } from '@microsoft/teams.common';
 
-import { openFileStream, type FileFetch, type GraphCredential } from './download';
+import { collectStream, openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileDownloadError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
 
@@ -40,7 +41,12 @@ function recordingFetch(responses: Array<{ status: number; body?: string }>) {
 const appCredential: GraphCredential = { actor: 'app', token: async () => 'app-token' };
 const agenticCredential: GraphCredential = { actor: 'agenticUser', token: async () => 'agent-token' };
 
-function target(over: Partial<{ scope: ConversationType; downloadUrl: string; contentUrl: string }> = {}) {
+/** A sharing link on another host than {@link CONTENT_URL}, so a test can tell which one was read. */
+const LINK = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12';
+const GRAPH = 'https://graph.microsoft.com/v1.0/shares';
+const REDACTED_SOURCE_URL = `${GRAPH}/u!redacted/driveItem/content`;
+
+function target(over: Partial<{ scope: ConversationType; downloadUrl: string; contentUrl: string; tenantId: string }> = {}) {
   return { scope: 'personal' as ConversationType, ...over };
 }
 
@@ -496,7 +502,7 @@ describe('an expired pre-authorized URL', () => {
 });
 
 /**
- * An agentic user's turn reads through Graph via the file's `contentUrl`, and never requests the bot's SharePoint token.
+ * An agentic user's turn reads through Graph, by the file's sharing link when it has one, and never requests the bot's SharePoint token.
  */
 describe('an agentic user\'s turn', () => {
   const sharePointCredential = () => {
@@ -510,17 +516,17 @@ describe('an agentic user\'s turn', () => {
       const { fetch, calls } = recordingFetch([{ status: 200 }]);
       const sharePoint = sharePointCredential();
 
-      const opened = await openFileStream(target({ scope, downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+      const opened = await openFileStream(target({ scope, downloadUrl: LINK, contentUrl: CONTENT_URL }), {
         fetch,
         credential: agenticCredential,
         sharePointCredential: sharePoint.credential,
       });
 
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
+      expect(calls[0].url).toBe(`${GRAPH}/${encodeSharingUrl(LINK)}/driveItem/content`);
       expect(calls[0].authorization).toContain('agent-token');
       expect(sharePoint.token).not.toHaveBeenCalled();
-      expect(opened.sourceUrl).not.toBe(DOWNLOAD_URL);
+      expect(opened.sourceUrl).toBe(REDACTED_SOURCE_URL);
     }
   );
 
@@ -701,6 +707,27 @@ describe('an agentic user Graph read that fails in the HTTP client', () => {
     }
   }
 
+  it('prints neither the token nor the sharing link when a link read gets no response', async () => {
+    const server = createServer((socket) => socket.destroy());
+    const root = await listening(server);
+
+    try {
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+        httpClient: new HttpClient(),
+        credential: { actor: 'agenticUser', token: async () => 'agent-token', baseUrlRoot: root },
+      }).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ isAxiosError: true, code: 'ECONNRESET' });
+      for (const printed of [JSON.stringify(error), inspect(error, { depth: null }), JSON.stringify((error as { toJSON: () => unknown }).toJSON()), (error as Error).message]) {
+        expect(printed).not.toContain('agent-token');
+        expect(printed).not.toContain(LINK);
+        expect(printed).not.toContain(encodeSharingUrl(LINK));
+      }
+    } finally {
+      server.close();
+    }
+  });
+
   it('prints neither the token nor the address when the request gets no response', async () => {
     const server = createServer((socket) => socket.destroy());
     const root = await listening(server);
@@ -789,5 +816,219 @@ describe('an agentic user Graph read that fails in the HTTP client', () => {
       server.closeAllConnections();
       server.close();
     }
+  });
+});
+
+describe('an agentic user\'s file read by its sharing link', () => {
+  const contentUrlAddress = `${GRAPH}/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`;
+  const linkAddress = `${GRAPH}/${encodeSharingUrl(LINK)}/driveItem/content`;
+
+  it('reads the contentUrl, and returns its real address, when the card has no link', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    const opened = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(calls.map((call) => call.url)).toEqual([contentUrlAddress]);
+    expect(opened.sourceUrl).toBe(contentUrlAddress);
+  });
+
+  it('keeps the link out of the returned address', async () => {
+    const { fetch } = recordingFetch([{ status: 200 }]);
+
+    const opened = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(opened.sourceUrl).toBe(REDACTED_SOURCE_URL);
+    expect(opened.sourceUrl).not.toContain(encodeSharingUrl(LINK));
+  });
+
+  it.each([
+    ['a tenant', 'tenant-1', contentUrlAddress],
+    ['a padded tenant', ' tenant-1 ', contentUrlAddress],
+    ['an empty tenant', '', linkAddress],
+    ['a whitespace-only tenant', ' \t ', linkAddress],
+    ['a tenant of only line breaks and form feeds', '\n\r\v\f', linkAddress],
+    ['a tenant of only a non-breaking space', '\u00a0', contentUrlAddress],
+  ])('reads the right address for a card with %s', async (_, tenantId, expected) => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL, tenantId }), { fetch, credential: agenticCredential });
+
+    expect(calls.map((call) => call.url)).toEqual([expected]);
+  });
+
+  it.each(['personal', 'groupChat', 'channel'] as ConversationType[])('reads a %s bot card that names a tenant by its contentUrl, through the HTTP client too', async (scope) => {
+    const urls: string[] = [];
+    const client = {
+      get: async (url: string) => {
+        urls.push(url);
+        return { status: 200, statusText: 'OK', data: Readable.from([Buffer.from('bytes')]), headers: {} };
+      },
+    } as unknown as HttpClient;
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const card = target({ scope, downloadUrl: LINK, contentUrl: CONTENT_URL, tenantId: 'tenant-1' });
+
+    const viaFetch = await openFileStream(card, { fetch, credential: agenticCredential });
+    const viaClient = await openFileStream(card, { httpClient: client, credential: agenticCredential });
+
+    expect(calls.map((call) => call.url)).toEqual([contentUrlAddress]);
+    expect(urls).toEqual([contentUrlAddress]);
+    expect(viaFetch.sourceUrl).toBe(contentUrlAddress);
+    expect(viaClient.sourceUrl).toBe(contentUrlAddress);
+  });
+
+  describe('a 401 after a redirect', () => {
+    function answeredBy(finalUrl: string): FileFetch {
+      return async () => {
+        const response = new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'Unsupported app only token.' } }), { status: 401 });
+        Object.defineProperty(response, 'url', { value: finalUrl });
+        return response;
+      };
+    }
+
+    it('says the redirect was refused when another host answered, keeping the service text in details', async () => {
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+        fetch: answeredBy('https://contoso-my.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1'),
+        credential: agenticCredential,
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(FileAccessError);
+      expect(error).toMatchObject({ status: 401, details: 'unauthorized: Unsupported app only token.' });
+      expect((error as Error).message).toBe(
+        'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs (service said: unauthorized: Unsupported app only token.)'
+      );
+    });
+
+    it.each([
+      ['Graph answered', linkAddress],
+      ['the final URL is unknown', ''],
+    ])('keeps the token guidance when %s', async (_, finalUrl) => {
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+        fetch: answeredBy(finalUrl),
+        credential: agenticCredential,
+      }).catch((err: unknown) => err);
+
+      expect((error as Error).message).toContain('was rejected');
+      expect((error as Error).message).not.toContain('redirect');
+    });
+
+    it('reads the final URL from the HTTP client', async () => {
+      const client = {
+        get: async () => ({
+          status: 401,
+          statusText: 'Unauthorized',
+          data: Readable.from([Buffer.from('')]),
+          headers: {},
+          request: { res: { responseUrl: 'https://contoso-my.sharepoint.com/personal/a/download.aspx' } },
+        }),
+      } as unknown as HttpClient;
+
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+        httpClient: client,
+        credential: agenticCredential,
+      }).catch((err: unknown) => err);
+
+      expect((error as Error).message).toContain('the redirect to SharePoint was refused');
+    });
+
+    it('says the redirect was refused on a contentUrl read too', async () => {
+      const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+        fetch: answeredBy('https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1'),
+        credential: agenticCredential,
+      }).catch((err: unknown) => err);
+
+      expect((error as Error).message).toContain('the redirect to SharePoint was refused');
+    });
+
+    it('keeps the token guidance when the HTTP client reports Graph as the final URL', async () => {
+      const client = {
+        get: async () => ({
+          status: 401,
+          statusText: 'Unauthorized',
+          data: Readable.from([Buffer.from('')]),
+          headers: {},
+          request: { res: { responseUrl: linkAddress } },
+        }),
+      } as unknown as HttpClient;
+
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+        httpClient: client,
+        credential: agenticCredential,
+      }).catch((err: unknown) => err);
+
+      expect((error as Error).message).toContain('was rejected');
+      expect((error as Error).message).not.toContain('redirect');
+    });
+
+    it('keeps the access guidance on a 403 from another host', async () => {
+      const fetch: FileFetch = async () => {
+        const response = new Response(null, { status: 403 });
+        Object.defineProperty(response, 'url', { value: 'https://contoso-my.sharepoint.com/personal/a/download.aspx' });
+        return response;
+      };
+
+      const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+      expect((error as Error).message).toContain('access was denied');
+      expect((error as Error).message).not.toContain('redirect');
+    });
+  });
+
+  describe('with and without pre-authenticated URLs', () => {
+    function recordingClient() {
+      const configs: Array<{ url: string; beforeRedirect?: (redirect: Record<string, any>) => void }> = [];
+      const client = {
+        get: async (url: string, config: { beforeRedirect?: (redirect: Record<string, any>) => void }) => {
+          configs.push({ url, beforeRedirect: config.beforeRedirect });
+          return { status: 200, statusText: 'OK', data: Readable.from([Buffer.from('bytes')]), headers: { 'content-type': 'application/pdf' } };
+        },
+      } as unknown as HttpClient;
+      return { client, configs };
+    }
+
+    it.each([
+      ['the link', LINK, linkAddress, REDACTED_SOURCE_URL],
+      ['the contentUrl', undefined, contentUrlAddress, contentUrlAddress],
+    ])('reads %s when Graph redirects, dropping the token and keeping Prefer on the hop', async (_, downloadUrl, address, sourceUrl) => {
+      const { client, configs } = recordingClient();
+
+      const opened = await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { httpClient: client, credential: agenticCredential });
+      const hop = {
+        protocol: 'https:',
+        host: 'contoso-my.sharepoint.com',
+        headers: { Authorization: 'Bearer agent-token', Prefer: 'redeemSharingLink, useGraphUrl' },
+      };
+      configs[0].beforeRedirect!(hop);
+
+      expect(configs.map((config) => config.url)).toEqual([address]);
+      expect(hop.headers).toEqual({ Prefer: 'redeemSharingLink, useGraphUrl' });
+      expect(new TextDecoder().decode(await collectStream(opened.stream))).toBe('bytes');
+      expect(opened.sourceUrl).toBe(sourceUrl);
+    });
+
+    it.each([
+      ['the link', LINK, linkAddress, REDACTED_SOURCE_URL],
+      ['the contentUrl', undefined, contentUrlAddress, contentUrlAddress],
+    ])('reads %s when Graph returns the bytes directly', async (_, downloadUrl, address, sourceUrl) => {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      const opened = await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+      expect(calls.map((call) => call.url)).toEqual([address]);
+      expect(calls[0].headers).toEqual({ Authorization: 'Bearer agent-token', Prefer: 'redeemSharingLink, useGraphUrl' });
+      expect(opened.sourceUrl).toBe(sourceUrl);
+    });
+
+    it.each([
+      ['the link', LINK, linkAddress, REDACTED_SOURCE_URL],
+      ['the contentUrl', undefined, contentUrlAddress, contentUrlAddress],
+    ])('reads %s through the HTTP client when Graph returns the bytes directly', async (_, downloadUrl, address, sourceUrl) => {
+      const { client, configs } = recordingClient();
+
+      const opened = await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { httpClient: client, credential: agenticCredential });
+
+      expect(configs.map((config) => config.url)).toEqual([address]);
+      expect(new TextDecoder().decode(await collectStream(opened.stream))).toBe('bytes');
+      expect(opened.sourceUrl).toBe(sourceUrl);
+    });
   });
 });
