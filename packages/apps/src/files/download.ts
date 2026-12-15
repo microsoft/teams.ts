@@ -1,6 +1,6 @@
 import { Readable } from 'stream';
 
-import { SpanKind } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import type { Attributes, Span } from '@opentelemetry/api';
 import { CanceledError } from 'axios';
 
@@ -16,10 +16,12 @@ import {
   APP_AUTH_TOKEN_RESULT,
   APP_FILES_DOWNLOAD_ERROR_REASON,
   APP_FILES_DOWNLOAD_NO_TOKEN_REASON,
+  APP_FILES_DOWNLOAD_ROUTE,
   APP_FILES_DOWNLOAD_TOKEN,
   APP_FILES_DOWNLOAD_URL_EXPIRED,
   APP_SPAN_NAMES,
   AppAuthCredentialKind,
+  AppFilesDownloadRoute,
 } from '../diagnostics/constants';
 import {
   entraErrorCodeOf,
@@ -432,8 +434,56 @@ async function openAgenticFileStream(
     throw new Error('cannot download file: no content URL is available');
   }
 
+  const contentUrl = target.contentUrl;
   const link = sharingLinkOf(target);
-  return openGraphFileStream(target, link ?? target.contentUrl, options, link !== undefined);
+
+  return getTeamsBotApplicationTracer().startActiveSpan(
+    APP_SPAN_NAMES.filesDownload,
+    { kind: SpanKind.INTERNAL },
+    async (span) => {
+      try {
+        return link === undefined
+          ? await readRecordingOnSpan(target, contentUrl, APP_FILES_DOWNLOAD_ROUTE.contentUrl, span, options)
+          : await readRecordingOnSpan(target, link, APP_FILES_DOWNLOAD_ROUTE.link, span, options);
+      } catch (err) {
+        // Set without a message; the span records the route, status and error code.
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        throw err;
+      } finally {
+        span.end();
+      }
+    }
+  );
+}
+
+/** What one Graph read recorded: the counter's attributes, and the service's error code, which goes on the span only. */
+type GraphRead = { attributes: Attributes; errorCode?: string; isSharingLink: boolean };
+
+function graphRead(route: AppFilesDownloadRoute): GraphRead {
+  return { attributes: { [APP_ATTRIBUTE_NAMES.filesDownloadRoute]: route }, isSharingLink: route === APP_FILES_DOWNLOAD_ROUTE.link };
+}
+
+/** Puts a read's attributes on the span, so the span describes the read that produced the result. */
+function recordOnSpan(span: Span, read: GraphRead): void {
+  span.setAttributes(read.attributes);
+  if (read.errorCode) {
+    span.setAttribute(APP_ATTRIBUTE_NAMES.filesDownloadErrorCode, read.errorCode);
+  }
+}
+
+async function readRecordingOnSpan(
+  target: FileFetchTarget,
+  sharingUrl: string,
+  route: AppFilesDownloadRoute,
+  span: Span,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  const read = graphRead(route);
+  try {
+    return await openGraphFileStream(target, sharingUrl, read, options);
+  } finally {
+    recordOnSpan(span, read);
+  }
 }
 
 /** Trims ASCII whitespace only: space, tab, line feed, vertical tab, form feed and carriage return. */
@@ -653,11 +703,14 @@ function downloadReasonAttribute(reason: FileDownloadReason): string {
 async function openGraphFileStream(
   target: FileFetchTarget,
   sharingUrl: string,
-  options?: OpenFileStreamOptions,
-  isSharingLink = false
+  read: GraphRead,
+  options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
   const actor = options?.credential?.actor;
-  const { token, failure, unexpectedActivity } = await tryResolveToken(options);
+  // A caller that already gave up isn't sent a token request either.
+  throwIfCancelled(options?.signal);
+  // A token request that's slow or stuck doesn't hold up a caller that gave up.
+  const { token, failure, unexpectedActivity } = await untilCancelled(tryResolveToken(options), options?.signal);
 
   // The permissions guidance below is for a token without file permissions, not for a token that couldn't be acquired.
   if (failure !== undefined) {
@@ -675,9 +728,41 @@ async function openGraphFileStream(
     throw new FileCredentialError(actor);
   }
 
+  // Acquiring the token can take a network round trip, so a caller that gave up meanwhile is not sent the request.
+  throwIfCancelled(options?.signal);
   const url = buildDriveItemContentUrl(sharingUrl, options?.credential?.baseUrlRoot);
   options?.log?.debug(`resolving bytes through Graph /shares as '${actor}'`);
-  const response = await requestFile(url, options, token, { Prefer: AGENTIC_USER_GRAPH_PREFER });
+  const { attributes } = read;
+  let response: TransportResponse;
+  try {
+    response = await requestFile(url, options, token, { Prefer: AGENTIC_USER_GRAPH_PREFER });
+  } catch (err) {
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = options?.signal?.aborted
+      ? APP_FILES_DOWNLOAD_ERROR_REASON.cancelled
+      : APP_FILES_DOWNLOAD_ERROR_REASON.network;
+    recordTeamsBotFilesDownloadRequest(attributes);
+    throw err;
+  }
+
+  attributes[APP_ATTRIBUTE_NAMES.httpResponseStatusCode] = response.status;
+  try {
+    return await readGraphResponse(target, sharingUrl, url, response, read, options);
+  } finally {
+    recordTeamsBotFilesDownloadRequest(attributes);
+  }
+}
+
+/** The bytes from a Graph read's response, or the error for one whose status isn't a success, with why recorded on `read`. */
+async function readGraphResponse(
+  target: FileFetchTarget,
+  sharingUrl: string,
+  url: string,
+  response: TransportResponse,
+  read: GraphRead,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  const actor = options?.credential?.actor;
+  const { attributes } = read;
 
   if (response.status === 401 || response.status === 403) {
     // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
@@ -685,13 +770,16 @@ async function openGraphFileStream(
     // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access error.
     throwIfCancelled(options?.signal);
     const details = extractServiceError(body);
-    const error = new FileAccessError(response.status, actor, details, { errorCode: extractServiceErrorCode(body) });
+    const errorCode = extractServiceErrorCode(body);
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = APP_FILES_DOWNLOAD_ERROR_REASON.refused;
+    read.errorCode = errorCode;
+    const error = new FileAccessError(response.status, actor, details, { errorCode });
     if (response.status === 401 && answeredByAnotherHost(url, response.finalUrl)) {
       // Graph redirected the read, and the host it redirected to refused it.
       error.message = 'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs' +
         (details ? ` (service said: ${details})` : '');
       // The stack's first line was written with the old message.
-      Error.captureStackTrace?.(error, openGraphFileStream);
+      Error.captureStackTrace?.(error, readGraphResponse);
     }
     throw error;
   }
@@ -701,15 +789,19 @@ async function openGraphFileStream(
     const body = await response.readText();
     // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not a download error.
     throwIfCancelled(options?.signal);
-    throw new FileDownloadError(downloadReasonOf(response.status, response.retryAfter), response.status, {
-      errorCode: extractServiceErrorCode(body),
+    const reason = downloadReasonOf(response.status, response.retryAfter);
+    const errorCode = extractServiceErrorCode(body);
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = downloadReasonAttribute(reason);
+    read.errorCode = errorCode;
+    throw new FileDownloadError(reason, response.status, {
+      errorCode,
       retryAfter: response.retryAfter,
       details: extractServiceError(body),
     });
   }
 
   const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
-  const sourceUrl = isSharingLink ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
+  const sourceUrl = read.isSharingLink ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
   return { stream: response.stream, sourceUrl, contentType };
 }
 

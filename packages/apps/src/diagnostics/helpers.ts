@@ -217,7 +217,7 @@ export function recordTeamsBotAppTokenClientSecretSharePoint(): void {
  */
 export function recordTeamsBotFilesDownloadRequest(attributes: MetricAttributes): void {
   filesDownloadRequestsCounter ??= getTeamsBotApplicationMeter().createCounter(APP_METRIC_NAMES.filesDownloadRequests, {
-    description: 'Number of requests the file helpers sent to a personal file\'s download URL, plus downloads stopped because there was no SharePoint token for a URL that isn\'t pre-authorized.',
+    description: 'Number of requests the file helpers sent to a personal file\'s download URL or, on an agentic user\'s turn, to Graph, plus downloads stopped because there was no SharePoint token for a URL that isn\'t pre-authorized.',
   });
   filesDownloadRequestsCounter.add(1, attributes);
 }

@@ -125,6 +125,7 @@ describe('App', () => {
     startActiveSpan.mockImplementation((name: string, options: unknown, callback: (span: Span) => unknown) => {
       const span = {
         setAttribute: jest.fn(),
+        setAttributes: jest.fn(),
         recordException: jest.fn(),
         setStatus: jest.fn(),
         end: jest.fn(),

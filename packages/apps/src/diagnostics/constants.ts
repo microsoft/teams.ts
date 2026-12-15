@@ -68,6 +68,8 @@ export const APP_ATTRIBUTE_NAMES = {
   filesDownloadStopped: 'files.download.stopped',
   filesDownloadErrorReason: 'files.download.error_reason',
   filesDownloadErrorCode: 'files.download.error_code',
+  /** Which read produced the result on an agentic user's turn: `link` or `content_url`. Not set on other reads. */
+  filesDownloadRoute: 'files.download.route',
   httpResponseStatusCode: 'http.response.status_code',
 } as const;
 
@@ -217,6 +219,18 @@ export const APP_FILES_DOWNLOAD_ERROR_REASON = {
   cancelled: 'cancelled',
   network: 'network',
 } as const;
+
+/**
+ * @internal
+ * Which read produced an agentic user's file: its sharing link or its contentUrl.
+ */
+export const APP_FILES_DOWNLOAD_ROUTE = {
+  link: 'link',
+  contentUrl: 'content_url',
+} as const;
+
+/** @internal */
+export type AppFilesDownloadRoute = (typeof APP_FILES_DOWNLOAD_ROUTE)[keyof typeof APP_FILES_DOWNLOAD_ROUTE];
 
 /**
  * @internal

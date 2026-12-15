@@ -834,7 +834,7 @@ describe('file download and getAppToken telemetry', () => {
       });
     });
 
-    it('requests no SharePoint token and records nothing on an agentic user\'s turn, which reads through Graph', async () => {
+    it('requests no SharePoint token on an agentic user\'s turn, and records the Graph read with its route', async () => {
       const token = tokenReturning(TOKENS.certificate);
       const { fetch, calls } = fakeFetch();
 
@@ -853,9 +853,162 @@ describe('file download and getAppToken telemetry', () => {
       expect(token).not.toHaveBeenCalled();
       expect(calls).toHaveLength(1);
       expect(calls[0].url).toContain('/shares/');
-      expect(await finishedSpans()).toEqual([]);
-      expect(await points(DOWNLOAD_COUNTER)).toEqual([]);
+      const [span] = await finishedSpans();
+      expect(span.name).toBe(DOWNLOAD_SPAN);
+      expect(span.attributes).toEqual({ 'files.download.route': 'content_url', 'http.response.status_code': 200 });
+      expect(await points(DOWNLOAD_COUNTER)).toEqual([
+        { attributes: { 'files.download.route': 'content_url', 'http.response.status_code': 200 }, value: 1 },
+      ]);
       expect(log.messages('warn')).toEqual([]);
+    });
+
+    describe('an agentic user\'s sharing link read', () => {
+      const LINK = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12';
+      const agentic = { actor: 'agenticUser' as const, token: async () => 'agent-token' };
+
+      /** A fetch that answers the link read with `link`, and the contentUrl read with `contentUrl`. */
+      function routedFetch(link: { status: number; body?: string }, contentUrl: { status: number; body?: string }) {
+        const linkPath = `/shares/u!${Buffer.from(LINK, 'utf8').toString('base64url')}/`;
+        return async (url: string) => {
+          const { status, body } = url.includes(linkPath) ? link : contentUrl;
+          return new Response(status === 200 ? 'file bytes' : (body ?? null), { status, headers: status === 200 ? {} : JSON_TYPE });
+        };
+      }
+
+      it('records the link route on a link read', async () => {
+        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 200 }, { status: 200 }), credential: agentic });
+
+        expect((await finishedSpans())[0].attributes).toEqual({ 'files.download.route': 'link', 'http.response.status_code': 200 });
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 200 }, value: 1 },
+        ]);
+      });
+
+      it('records the error code on the span only', async () => {
+        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 403, body: jsonError('accessDenied') }, { status: 200 }), credential: agentic });
+
+        expect((await finishedSpans())[0].attributes).toEqual({
+          'files.download.route': 'link',
+          'http.response.status_code': 403,
+          'files.download.error_reason': 'refused',
+          'files.download.error_code': 'accessDenied',
+        });
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 403, 'files.download.error_reason': 'refused' }, value: 1 },
+        ]);
+      });
+
+      it('records a failed read with no message, exception or service text on the span', async () => {
+        await download(
+          { downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL },
+          {
+            fetch: routedFetch({ status: 404, body: jsonError('itemNotFound') }, { status: 403, body: jsonError('accessDenied') }),
+            credential: agentic,
+            log: log.logger,
+          }
+        );
+
+        const [span] = await finishedSpans();
+        expect(span.status).toEqual({ code: SpanStatusCode.ERROR });
+        expect(span.events).toEqual([]);
+        const recorded = (await recordedValues()).join(' ');
+        expect(recorded).not.toContain(SERVICE_MESSAGE);
+        expect(recorded).not.toContain('u!');
+        expect(recorded).not.toContain(LINK);
+        expect(recorded).not.toContain('agent-token');
+      });
+
+      it.each([
+        [404, 'itemNotFound', 'not_found'],
+        [429, 'activityLimitReached', 'throttled'],
+        [500, 'generalException', 'failed'],
+        [409, 'conflict', 'failed'],
+      ])('records a contentUrl read that fails with %i, its reason and its code', async (status, code, reason) => {
+        await download({ contentUrl: CONTENT_URL }, { fetch: answeringFetch(status, { headers: JSON_TYPE, body: jsonError(code) }).fetch, credential: agentic });
+
+        expect((await finishedSpans())[0].attributes).toEqual({
+          'files.download.route': 'content_url',
+          'http.response.status_code': status,
+          'files.download.error_reason': reason,
+          'files.download.error_code': code,
+        });
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'content_url', 'http.response.status_code': status, 'files.download.error_reason': reason }, value: 1 },
+        ]);
+      });
+
+      it.each([
+        ['network', undefined],
+        ['cancelled', 'abort'],
+      ])('records a read that gets no response as %s', async (reason, abort) => {
+        const controller = new AbortController();
+        const fetch = async () => {
+          if (abort) {
+            controller.abort();
+          }
+          throw new TypeError('fetch failed');
+        };
+
+        await download({ contentUrl: CONTENT_URL }, { fetch, credential: agentic, signal: controller.signal });
+
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'content_url', 'files.download.error_reason': reason }, value: 1 },
+        ]);
+      });
+
+      it('counts no request when the token could not be acquired', async () => {
+        const { fetch, calls } = fakeFetch();
+
+        await download({ contentUrl: CONTENT_URL }, {
+          fetch,
+          credential: { actor: 'agenticUser', token: async () => { throw new Error('tenantId is required'); } },
+        });
+
+        expect(calls).toEqual([]);
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([]);
+        expect((await finishedSpans())[0].attributes).toEqual({ 'files.download.route': 'content_url' });
+      });
+
+      it('sends nothing and counts nothing when the caller gives up while the token is acquired', async () => {
+        const { fetch, calls } = fakeFetch();
+        const controller = new AbortController();
+        const token = async () => {
+          controller.abort();
+          return 'agent-token';
+        };
+
+        const error = await download({ contentUrl: CONTENT_URL }, { fetch, credential: { actor: 'agenticUser', token }, signal: controller.signal });
+
+        expect((error as Error).name).toBe('CanceledError');
+        expect(calls).toEqual([]);
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([]);
+      });
+
+      it('surfaces a cancel at once while the token is still pending, sending and counting nothing', async () => {
+        const { fetch, calls } = fakeFetch();
+        const controller = new AbortController();
+        const token = () => new Promise<string>(() => controller.abort());
+
+        const error = await download({ contentUrl: CONTENT_URL }, { fetch, credential: { actor: 'agenticUser', token }, signal: controller.signal });
+
+        expect((error as Error).name).toBe('CanceledError');
+        expect(calls).toEqual([]);
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([]);
+      });
+
+      it('sends nothing and counts nothing when the caller already gave up', async () => {
+        const { fetch, calls } = fakeFetch();
+        const token = jest.fn(async () => 'agent-token');
+        const controller = new AbortController();
+        controller.abort();
+
+        const error = await download({ contentUrl: CONTENT_URL }, { fetch, credential: { actor: 'agenticUser', token }, signal: controller.signal });
+
+        expect((error as Error).name).toBe('CanceledError');
+        expect(token).not.toHaveBeenCalled();
+        expect(calls).toEqual([]);
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([]);
+      });
     });
 
     it.each([
