@@ -442,9 +442,11 @@ async function openAgenticFileStream(
     { kind: SpanKind.INTERNAL },
     async (span) => {
       try {
-        return link === undefined
-          ? await readRecordingOnSpan(target, contentUrl, APP_FILES_DOWNLOAD_ROUTE.contentUrl, span, options)
-          : await readRecordingOnSpan(target, link, APP_FILES_DOWNLOAD_ROUTE.link, span, options);
+        if (link === undefined) {
+          return await readRecordingOnSpan(target, contentUrl, APP_FILES_DOWNLOAD_ROUTE.contentUrl, span, options);
+        }
+
+        return await readLinkFallingBackToContentUrl(target, link, contentUrl, span, options);
       } catch (err) {
         // Set without a message; the span records the route, status and error code.
         span.setStatus({ code: SpanStatusCode.ERROR });
@@ -454,6 +456,47 @@ async function openAgenticFileStream(
       }
     }
   );
+}
+
+/**
+ * Read a file by its sharing link, and when the link read gets a 400, 403 or 404, by its `contentUrl` once.
+ *
+ * When both reads fail with a status, the `contentUrl` read's error is thrown, with the link read's error as its `cause`.
+ */
+async function readLinkFallingBackToContentUrl(
+  target: FileFetchTarget,
+  link: string,
+  contentUrl: string,
+  span: Span,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  const linkRead = graphRead(APP_FILES_DOWNLOAD_ROUTE.link);
+  try {
+    const opened = await openGraphFileStream(target, link, linkRead, options);
+    recordOnSpan(span, linkRead);
+    return opened;
+  } catch (linkError) {
+    if (!isFallbackStatus(linkError)) {
+      recordOnSpan(span, linkRead);
+      throw linkError;
+    }
+
+    const answer = linkError.errorCode ? `status ${linkError.status}, code ${linkError.errorCode}` : `status ${linkError.status}`;
+    options?.log?.warn(`the file's sharing link couldn't be read (${answer}), so the SDK is reading its contentUrl on the developer's behalf`);
+    span.setAttribute(APP_ATTRIBUTE_NAMES.filesDownloadLinkStatus, linkError.status);
+
+    try {
+      return await readRecordingOnSpan(target, contentUrl, APP_FILES_DOWNLOAD_ROUTE.fallback, span, options);
+    } catch (contentUrlError) {
+      if (contentUrlError instanceof FileAccessError || contentUrlError instanceof FileDownloadError) {
+        const separator = contentUrlError.message.endsWith('.') ? '' : '.';
+        contentUrlError.message += `${separator} The file's sharing link was also tried and failed (${answer}); see cause.`;
+        contentUrlError.cause = linkError;
+      }
+
+      throw contentUrlError;
+    }
+  }
 }
 
 /** What one Graph read recorded: the counter's attributes, and the service's error code, which goes on the span only. */
@@ -484,6 +527,12 @@ async function readRecordingOnSpan(
   } finally {
     recordOnSpan(span, read);
   }
+}
+
+/** Whether a failed link read is one the `contentUrl` read is tried after: a 403, or a 400 or 404. */
+function isFallbackStatus(err: unknown): err is FileAccessError | FileDownloadError {
+  return (err instanceof FileAccessError && err.status === 403) ||
+    (err instanceof FileDownloadError && (err.status === 400 || err.status === 404));
 }
 
 /** Trims ASCII whitespace only: space, tab, line feed, vertical tab, form feed and carriage return. */

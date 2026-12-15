@@ -2,7 +2,7 @@
  * Integration tests for how a file is read depending on whose turn it is, against live Graph.
  *
  * On an agentic user's turn, a file is read through Graph as the agentic user via its `contentUrl`, in personal, group
- * chat and channel scope, and its download URL is never fetched. A file with no `contentUrl` is refused before any
+ * chat and channel scope, and a bot card's download URL is left unread. A file with no `contentUrl` is refused before any
  * request. A turn marked as an agentic user's but missing an ID fails closed rather than reading as the bot. On any
  * other turn, including an agentic app instance's with no user, a file with only a `contentUrl` is never read through Graph:
  * it isn't listed, and reading it throws before any request.
@@ -696,8 +696,7 @@ describeIfConfigured('Files on an agentic user\'s turn', () => {
   it('reads the file on an agentic user\'s turn through the app\'s ctx.files', async () => {
     requireFile();
 
-    // If the app fetched this download URL instead of reading through Graph, the request would fail with a connection
-    // error.
+    // Graph can't resolve this sharing link, so the read falls back to the contentUrl.
     const result = await downloadThroughApp(
       agenticTurn(agenticUserId, {
         downloadUrl: 'https://files.invalid/never-fetched.txt',

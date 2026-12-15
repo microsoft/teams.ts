@@ -884,17 +884,53 @@ describe('file download and getAppToken telemetry', () => {
         ]);
       });
 
-      it('records the error code on the span only', async () => {
-        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 403, body: jsonError('accessDenied') }, { status: 200 }), credential: agentic });
+      it('records both requests and the link\'s status when it falls back', async () => {
+        await download(
+          { downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL },
+          { fetch: routedFetch({ status: 403, body: jsonError('accessDenied') }, { status: 200 }), credential: agentic, log: log.logger }
+        );
 
         expect((await finishedSpans())[0].attributes).toEqual({
-          'files.download.route': 'link',
+          'files.download.route': 'fallback',
+          'files.download.link_status': 403,
+          'http.response.status_code': 200,
+        });
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 403, 'files.download.error_reason': 'refused' }, value: 1 },
+          { attributes: { 'files.download.route': 'fallback', 'http.response.status_code': 200 }, value: 1 },
+        ]);
+      });
+
+      it('records the contentUrl read\'s outcome on the span, and both requests, when the fallback also fails', async () => {
+        await download(
+          { downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL },
+          { fetch: routedFetch({ status: 404, body: jsonError('itemNotFound') }, { status: 403, body: jsonError('accessDenied') }), credential: agentic }
+        );
+
+        expect((await finishedSpans())[0].attributes).toEqual({
+          'files.download.route': 'fallback',
+          'files.download.link_status': 404,
           'http.response.status_code': 403,
           'files.download.error_reason': 'refused',
           'files.download.error_code': 'accessDenied',
         });
         expect(await points(DOWNLOAD_COUNTER)).toEqual([
-          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 403, 'files.download.error_reason': 'refused' }, value: 1 },
+          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 404, 'files.download.error_reason': 'not_found' }, value: 1 },
+          { attributes: { 'files.download.route': 'fallback', 'http.response.status_code': 403, 'files.download.error_reason': 'refused' }, value: 1 },
+        ]);
+      });
+
+      it('records the error code on the span only', async () => {
+        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 401, body: jsonError('unauthenticated') }, { status: 200 }), credential: agentic });
+
+        expect((await finishedSpans())[0].attributes).toEqual({
+          'files.download.route': 'link',
+          'http.response.status_code': 401,
+          'files.download.error_reason': 'refused',
+          'files.download.error_code': 'unauthenticated',
+        });
+        expect(await points(DOWNLOAD_COUNTER)).toEqual([
+          { attributes: { 'files.download.route': 'link', 'http.response.status_code': 401, 'files.download.error_reason': 'refused' }, value: 1 },
         ]);
       });
 

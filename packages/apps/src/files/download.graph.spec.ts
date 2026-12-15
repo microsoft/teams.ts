@@ -6,7 +6,7 @@ import { inspect } from 'util';
 import { isCancel } from 'axios';
 
 import { ConversationType } from '@microsoft/teams.api';
-import { Client as HttpClient } from '@microsoft/teams.common';
+import { Client as HttpClient, type ILogger } from '@microsoft/teams.common';
 
 import { collectStream, openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileDownloadError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
@@ -1081,5 +1081,238 @@ describe('an agentic user\'s read refused with a 401 or 403', () => {
     }).catch((err: unknown) => err);
 
     expect(isCancel(error)).toBe(true);
+  });
+});
+
+describe('an agentic user\'s link read that falls back to the contentUrl', () => {
+  const linkAddress = `${GRAPH}/${encodeSharingUrl(LINK)}/driveItem/content`;
+  const contentUrlAddress = `${GRAPH}/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`;
+
+  type Answer = { status: number; code?: string; retryAfter?: string } | Error;
+
+  /** A fetch that answers the link read with `link` and the contentUrl read with `contentUrl`, and records each request and whether the previous response's body was read first. */
+  function routedFetch(link: Answer, contentUrl: Answer) {
+    const calls: Array<{ url: string; headers?: Record<string, string>; previousBodyRead: boolean }> = [];
+    let previousBodyRead = true;
+    const fetch: FileFetch = async (url, init) => {
+      calls.push({ url, headers: init?.headers, previousBodyRead });
+      const answer = url === linkAddress ? link : contentUrl;
+      if (answer instanceof Error) {
+        throw answer;
+      }
+
+      if (answer.status === 200) {
+        return new Response('bytes', { status: 200, headers: { 'content-type': 'application/pdf' } });
+      }
+
+      previousBodyRead = false;
+      const text = JSON.stringify({ error: { code: answer.code, message: `Graph says ${answer.status}.` } });
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          previousBodyRead = true;
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: answer.status,
+        headers: { 'content-type': 'application/json', ...(answer.retryAfter ? { 'retry-after': answer.retryAfter } : {}) },
+      });
+    };
+    return { fetch, calls };
+  }
+
+  function recordingLog() {
+    const warnings: string[] = [];
+    const log = { warn: (message: string) => warnings.push(message), debug: () => {}, info: () => {}, error: () => {}, log: () => {} } as unknown as ILogger;
+    return { log, warnings };
+  }
+
+  function read(fetch: FileFetch, options: { log?: ILogger; signal?: AbortSignal } = {}) {
+    return openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential, ...options });
+  }
+
+  it.each([
+    [400, 'invalidRequest'],
+    [403, 'accessDenied'],
+    [404, 'itemNotFound'],
+  ])('reads the contentUrl once after a link %i, and warns once without either address', async (status, code) => {
+    const { fetch, calls } = routedFetch({ status, code }, { status: 200 });
+    const { log, warnings } = recordingLog();
+
+    const opened = await read(fetch, { log });
+
+    expect(calls.map((call) => call.url)).toEqual([linkAddress, contentUrlAddress]);
+    expect(calls[1].headers?.['Prefer']).toBe('redeemSharingLink, useGraphUrl');
+    expect(calls[1].previousBodyRead).toBe(true);
+    expect(opened.sourceUrl).toBe(contentUrlAddress);
+    expect(warnings).toEqual([
+      `the file's sharing link couldn't be read (status ${status}, code ${code}), so the SDK is reading its contentUrl on the developer's behalf`,
+    ]);
+  });
+
+  it('falls back without a logger', async () => {
+    const { fetch } = routedFetch({ status: 403, code: 'accessDenied' }, { status: 200 });
+
+    await expect(read(fetch)).resolves.toMatchObject({ sourceUrl: contentUrlAddress });
+  });
+
+  it.each([
+    [400, FileDownloadError],
+    [403, FileAccessError],
+    [404, FileDownloadError],
+  ])('throws the contentUrl error, with the link %i error as its cause, when both reads fail', async (status, LinkError) => {
+    const { fetch, calls } = routedFetch({ status, code: 'linkCode' }, { status: 403, code: 'accessDenied' });
+
+    const error = await read(fetch).catch((err: unknown) => err);
+
+    expect(calls).toHaveLength(2);
+    expect(error).toBeInstanceOf(FileAccessError);
+    expect(error).toMatchObject({ status: 403, details: 'accessDenied: Graph says 403.' });
+    expect((error as Error).message).toMatch(new RegExp(`\\(service said: accessDenied: Graph says 403\\.\\)\\. The file's sharing link was also tried and failed \\(status ${status}, code linkCode\\); see cause\\.$`));
+    expect((error as Error).cause).toBeInstanceOf(LinkError);
+    expect((error as Error).cause).toMatchObject({ status, errorCode: 'linkCode' });
+    for (const message of [(error as Error).message, ((error as Error).cause as Error).message]) {
+      expect(message).not.toContain(LINK);
+      expect(message).not.toContain('u!');
+      expect(message).not.toContain(CONTENT_URL);
+    }
+  });
+
+  it('keeps the contentUrl error\'s own type and retry advice', async () => {
+    const { fetch } = routedFetch({ status: 404, code: 'itemNotFound' }, { status: 429, code: 'activityLimitReached', retryAfter: '30' });
+
+    const error = await read(fetch).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileDownloadError);
+    expect(error).toMatchObject({ reason: 'throttled', status: 429, retryAfter: '30' });
+    expect((error as Error).cause).toMatchObject({ reason: 'notFound', status: 404 });
+  });
+
+  it('ends the contentUrl error\'s sentence before the suffix when it has no service text', async () => {
+    const fetch: FileFetch = async (url) =>
+      url === linkAddress
+        ? new Response(JSON.stringify({ error: { code: 'itemNotFound' } }), { status: 404, headers: { 'content-type': 'application/json' } })
+        : new Response(null, { status: 403 });
+
+    const error = await read(fetch).catch((err: unknown) => err);
+
+    expect((error as Error).message).toMatch(/may not exist\. The file's sharing link was also tried and failed \(status 404, code itemNotFound\); see cause\.$/);
+  });
+
+  it('leaves the code out of the suffix when the link read had none', async () => {
+    const { fetch } = routedFetch({ status: 403 }, { status: 403, code: 'accessDenied' });
+
+    const error = await read(fetch).catch((err: unknown) => err);
+
+    expect((error as Error).message).toMatch(/The file's sharing link was also tried and failed \(status 403\); see cause\.$/);
+  });
+
+  it('throws the contentUrl read\'s own error, unchanged, when it gets no response', async () => {
+    const failure = new TypeError('fetch failed');
+    const { fetch } = routedFetch({ status: 403, code: 'accessDenied' }, failure);
+
+    const error = await read(fetch).catch((err: unknown) => err);
+
+    expect(error).toBe(failure);
+    expect(failure.message).toBe('fetch failed');
+    expect(failure.cause).toBeUndefined();
+  });
+
+  it.each([
+    ['a 401', { status: 401, code: 'unauthenticated' }],
+    ['a 429', { status: 429, code: 'activityLimitReached' }],
+    ['a 500', { status: 500, code: 'generalException' }],
+    ['a 409', { status: 409, code: 'conflict' }],
+    ['no response', new TypeError('fetch failed')],
+  ] as [string, Answer][])('does not fall back after %s', async (_, link) => {
+    const { fetch, calls } = routedFetch(link, { status: 200 });
+    const { log, warnings } = recordingLog();
+
+    await expect(read(fetch, { log })).rejects.toBeDefined();
+
+    expect(calls).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it('surfaces a cancel while the link\'s error body is read, without falling back', async () => {
+    const controller = new AbortController();
+    const { fetch: answer, calls } = routedFetch({ status: 403, code: 'accessDenied' }, { status: 200 });
+    const fetch: FileFetch = async (url, init) => {
+      const response = await answer(url, init);
+      controller.abort();
+      return response;
+    };
+    const { log, warnings } = recordingLog();
+
+    const error = await read(fetch, { log, signal: controller.signal }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it('surfaces a cancel during the fallback\'s token request, after the warning, with one request', async () => {
+    const controller = new AbortController();
+    const { fetch, calls } = routedFetch({ status: 403, code: 'accessDenied' }, { status: 200 });
+    const { log, warnings } = recordingLog();
+    let tokens = 0;
+    const credential: GraphCredential = {
+      actor: 'agenticUser',
+      token: async () => {
+        tokens += 1;
+        if (tokens === 2) {
+          controller.abort();
+        }
+        return 'agent-token';
+      },
+    };
+
+    const error = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), { fetch, credential, log, signal: controller.signal }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('surfaces a cancel during the contentUrl read as itself', async () => {
+    const controller = new AbortController();
+    const { fetch: answer } = routedFetch({ status: 403, code: 'accessDenied' }, { status: 403, code: 'accessDenied' });
+    const fetch: FileFetch = async (url, init) => {
+      const response = await answer(url, init);
+      if (url === contentUrlAddress) {
+        controller.abort();
+      }
+      return response;
+    };
+
+    const error = await read(fetch, { signal: controller.signal }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+    expect((error as Error).cause).toBeUndefined();
+  });
+
+  it('falls back through the HTTP client too', async () => {
+    const urls: string[] = [];
+    const headers: Array<Record<string, unknown>> = [];
+    const client = {
+      get: async (url: string, config: { headers: Record<string, unknown> }) => {
+        urls.push(url);
+        headers.push(config.headers);
+        const status = url === linkAddress ? 403 : 200;
+        return {
+          status,
+          statusText: '',
+          data: Readable.from([Buffer.from(status === 200 ? 'bytes' : '{"error":{"code":"accessDenied"}}')]),
+          headers: { 'content-type': status === 200 ? 'application/pdf' : 'application/json' },
+        };
+      },
+    } as unknown as HttpClient;
+
+    const opened = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), { httpClient: client, credential: agenticCredential });
+
+    expect(urls).toEqual([linkAddress, contentUrlAddress]);
+    expect(headers[1]['Prefer']).toBe('redeemSharingLink, useGraphUrl');
+    expect(opened.sourceUrl).toBe(contentUrlAddress);
   });
 });
