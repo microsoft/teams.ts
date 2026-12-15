@@ -8,7 +8,7 @@ import { ConversationType } from '@microsoft/teams.api';
 import { Client as HttpClient } from '@microsoft/teams.common';
 
 import { openFileStream, type FileFetch, type GraphCredential } from './download';
-import { FileAccessError, FileCredentialError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
+import { FileAccessError, FileCredentialError, FileDownloadError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
 
 const CONTENT_URL = 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf';
@@ -251,10 +251,8 @@ describe('graphShare fetch path', () => {
     expect((error as FileAccessError).message).not.toContain('never have been shared');
   });
 
-  it('names the identity and carries the service message on a status it does not map', async () => {
-    // A status outside 401/403 is not a typed reason, so the only diagnosis a caller gets is what the service said
-    // and who was refused. An identity with no provisioned drive is the case that makes this matter, because Graph
-    // answers the drive lookup rather than the sharing token and the message is the only thing that says so.
+  it('carries the service message on a status other than 401 or 403', async () => {
+    // For an identity with no provisioned drive, Graph answers the drive lookup rather than the sharing token, and the service message is the only thing that says so.
     const { fetch } = recordingFetch([
       {
         status: 404,
@@ -262,9 +260,72 @@ describe('graphShare fetch path', () => {
       },
     ]);
 
-    await expect(
-      openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential })
-    ).rejects.toThrow(/agenticUser.*404.*mysite/s);
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileDownloadError);
+    expect(error).toMatchObject({
+      reason: 'notFound',
+      status: 404,
+      errorCode: 'ResourceNotFound',
+      details: 'ResourceNotFound: Unable to retrieve the mysite URL.',
+    });
+    expect((error as Error).message).toMatch(/404.*\(service said: ResourceNotFound: Unable to retrieve the mysite URL\.\)$/s);
+  });
+
+  it.each([
+    [404, undefined, 'notFound'],
+    [429, undefined, 'throttled'],
+    [503, '30', 'throttled'],
+    [503, undefined, 'failed'],
+    [500, undefined, 'failed'],
+    [400, undefined, 'failed'],
+    [409, undefined, 'failed'],
+    [410, undefined, 'failed'],
+  ] as const)('throws FileDownloadError for a %i (Retry-After %s) as %s', async (status, retryAfter, reason) => {
+    const fetch: FileFetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'someCode', message: 'Graph said so.' } }), {
+        status,
+        headers: { 'content-type': 'application/json', ...(retryAfter ? { 'retry-after': retryAfter } : {}) },
+      });
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileDownloadError);
+    expect(error).toMatchObject({ reason, status, errorCode: 'someCode', retryAfter, details: 'someCode: Graph said so.' });
+  });
+
+  it('throws FileDownloadError when a success response has no body', async () => {
+    const fetch: FileFetch = async () => new Response(null, { status: 200 });
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileDownloadError);
+    expect(error).toMatchObject({ reason: 'failed', status: 200 });
+  });
+
+  it('keeps a non-JSON error body as the details, with no error code', async () => {
+    const { fetch } = recordingFetch([{ status: 502, body: 'Bad gateway' }]);
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect(error).toMatchObject({ reason: 'failed', status: 502, details: 'Bad gateway' });
+    expect((error as FileDownloadError).errorCode).toBeUndefined();
+  });
+
+  it('surfaces the caller\'s cancel, not a download error, when the caller aborts while the error body is read', async () => {
+    const controller = new AbortController();
+    const fetch: FileFetch = async () => {
+      controller.abort();
+      return new Response(JSON.stringify({ error: { code: 'itemNotFound' } }), { status: 404 });
+    };
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+      fetch,
+      signal: controller.signal,
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
   });
 
 });

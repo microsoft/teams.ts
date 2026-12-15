@@ -595,7 +595,7 @@ async function downloadUrlError(
   return error;
 }
 
-/** Why a download URL request whose status isn't a success failed, for any status other than a `401` or `403`. */
+/** Why a download URL request or an agentic user's Graph read failed, for any status that isn't a success other than a `401` or `403`. */
 function downloadReasonOf(status: number, retryAfter?: string): FileDownloadReason {
   if (status === 404) {
     return 'notFound';
@@ -658,13 +658,15 @@ async function openGraphFileStream(
   }
 
   if (!response.ok || !response.stream) {
-    // Carry Graph's own text and name the identity, as the 401/403 arm does.
-    // An unexpected status here is often diagnosable only from the service message, so discarding it would leave the caller a bare status code.
-    const details = extractServiceError(await response.readText());
-    throw new Error(
-      `failed to download file through Graph as '${actor ?? 'app'}': ${response.status} ${response.statusText}`.trim() +
-        (details ? ` (${details})` : '')
-    );
+    // An unexpected status here is often diagnosable only from the service message, so Graph's own text is carried as the 401/403 arm does.
+    const body = await response.readText();
+    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not a download error.
+    throwIfCancelled(options?.signal);
+    throw new FileDownloadError(downloadReasonOf(response.status, response.retryAfter), response.status, {
+      errorCode: extractServiceErrorCode(body),
+      retryAfter: response.retryAfter,
+      details: extractServiceError(body),
+    });
   }
 
   const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';

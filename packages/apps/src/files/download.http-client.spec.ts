@@ -173,6 +173,18 @@ describe('file download via HttpClient', () => {
     });
   });
 
+  it('keeps the service\'s text out of a download URL read\'s error', async () => {
+    const transport = new CapturingTransport(404, '{"error":{"code":"itemNotFound","message":"Service-side text."}}', {
+      'content-type': 'application/json',
+    });
+    const client = new HttpClient({ middlewares: [transport] });
+
+    const error = await fileWith(client).download().catch((err: unknown) => err);
+
+    expect(error).toMatchObject({ name: 'FileDownloadError', details: undefined });
+    expect((error as Error).message).not.toContain('Service-side text');
+  });
+
   it('prefers an explicitly injected fetch over the client', async () => {
     const transport = new CapturingTransport(200, 'from client');
     const client = new HttpClient({ middlewares: [transport] });
