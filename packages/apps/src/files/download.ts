@@ -634,9 +634,12 @@ async function openGraphFileStream(
   const actor = options?.credential?.actor;
   const { token, failure, unexpectedActivity } = await tryResolveToken(options);
 
-  if (unexpectedActivity) {
+  // The permissions guidance below is for a token without file permissions, not for a token that couldn't be acquired.
+  if (failure !== undefined) {
     const error = new FileCredentialError(actor, failure);
-    error.message = `cannot fetch file bytes through Graph: unexpected activity: ${failure}`;
+    error.message = unexpectedActivity
+      ? `cannot fetch file bytes through Graph: unexpected activity: ${failure}`
+      : `cannot fetch file bytes through Graph: the agentic user's token could not be acquired${failure ? ` (${failure})` : ''}`;
     // The stack's first line was written with the old message.
     Error.captureStackTrace?.(error, openGraphFileStream);
     throw error;
@@ -644,8 +647,7 @@ async function openGraphFileStream(
 
   // Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
   if (!token || carriesNoGraphPermissions(token)) {
-    // An acquisition that threw is not the same as an identity with no permissions, and the guidance for one is wrong for the other, so the cause is carried rather than dropped.
-    throw new FileCredentialError(actor, failure);
+    throw new FileCredentialError(actor);
   }
 
   const url = buildDriveItemContentUrl(sharingUrl, options?.credential?.baseUrlRoot);
@@ -748,7 +750,7 @@ async function tryResolveToken(
   try {
     return { token: await options.credential.token() };
   } catch (err) {
-    const failure = (err as Error).message;
+    const failure = err instanceof Error ? err.message : String(err);
     options.log?.debug(`could not acquire a Graph token: ${failure}`);
     return { failure, unexpectedActivity: err instanceof UnexpectedActivityError };
   }

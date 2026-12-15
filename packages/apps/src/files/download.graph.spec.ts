@@ -119,9 +119,7 @@ describe('graphShare fetch path', () => {
   });
 
   it('carries the acquisition failure as the cause when the credential throws', async () => {
-    // An acquisition that threw and an identity with no permissions both arrive here as "no token", but the fixes
-    // differ: one is a transient or configuration fault, the other is a consent problem. The canned guidance names
-    // consent, so without the cause a transient Entra failure reads as a permissions problem that is not there.
+    // A token that couldn't be acquired and a token without file permissions have different fixes, so the message says which one happened and carries the cause.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
     const throws: GraphCredential = {
       actor: 'agenticUser',
@@ -136,6 +134,28 @@ describe('graphShare fetch path', () => {
       name: 'FileCredentialError',
       actor: 'agenticUser',
       cause: 'AADSTS7000215: Invalid client secret provided.',
+      message: 'cannot fetch file bytes through Graph: the agentic user\'s token could not be acquired (AADSTS7000215: Invalid client secret provided.)',
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['a non-Error value', 'tenantId is required', ' (tenantId is required)'],
+    ['an Error with an empty message', new Error(''), ''],
+  ])('says the token could not be acquired when the credential throws %s', async (_, thrown, suffix) => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const throws: GraphCredential = {
+      actor: 'agenticUser',
+      token: async () => {
+        throw thrown;
+      },
+    };
+
+    await expect(
+      openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: throws })
+    ).rejects.toMatchObject({
+      name: 'FileCredentialError',
+      message: `cannot fetch file bytes through Graph: the agentic user's token could not be acquired${suffix}`,
     });
     expect(calls).toHaveLength(0);
   });
@@ -152,7 +172,7 @@ describe('graphShare fetch path', () => {
         fetch,
         credential: { actor: 'agenticUser', token: async () => rolelessToken },
       })
-    ).rejects.toMatchObject({ name: 'FileCredentialError', actor: 'agenticUser' });
+    ).rejects.toMatchObject({ name: 'FileCredentialError', actor: 'agenticUser', message: expect.stringContaining('no usable Graph permissions') });
 
     expect(calls).toHaveLength(0);
   });
