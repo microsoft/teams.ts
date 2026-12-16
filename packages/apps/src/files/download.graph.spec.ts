@@ -1000,6 +1000,33 @@ describe('an agentic user\'s file read by its sharing link', () => {
       }
     });
 
+    it('replaces an address on the host Graph redirected to in that host\'s refusal', async () => {
+      const storage = await trustedHttpsServer((req, res) => {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'unauthorized', message: `Rejected https://127.0.0.1:${req.socket.localPort}${req.url} for this caller.` } }));
+      });
+      const graph = createHttpServer((_req, res) => {
+        res.writeHead(302, { location: `${storage.root}/personal/a/download.aspx?UniqueId=1&tempauth=HOPSECRET` });
+        res.end();
+      });
+      await new Promise<void>((resolve) => graph.listen(0, '127.0.0.1', resolve));
+
+      try {
+        const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+          httpClient: new HttpClient(),
+          credential: { ...agenticCredential, baseUrlRoot: `http://127.0.0.1:${(graph.address() as AddressInfo).port}` },
+        }).catch((err: unknown) => err);
+
+        expect(error).toBeInstanceOf(FileAccessError);
+        expect((error as FileAccessError).details).toBe('unauthorized: Rejected redacted for this caller.');
+        expect((error as Error).message).toContain('the redirect to SharePoint was refused');
+        expect((error as Error).message).not.toContain('HOPSECRET');
+      } finally {
+        graph.close();
+        storage.close();
+      }
+    });
+
     it('keeps the token and the Prefer header when Graph redirects to another Graph address', async () => {
       const seen: Array<{ url?: string; authorization?: string; prefer?: string }> = [];
       const graph = await trustedHttpsServer((req, res) => {

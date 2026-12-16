@@ -822,7 +822,7 @@ async function readGraphResponse(
     const body = await response.readText();
     // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access or download error.
     throwIfCancelled(options?.signal);
-    const details = serviceTextOf(body, sharingUrl);
+    const details = serviceTextOf(body, sharingUrl, response.finalUrl);
     const errorCode = extractServiceErrorCode(body);
     read.errorCode = errorCode;
 
@@ -851,23 +851,20 @@ async function readGraphResponse(
 }
 
 /**
- * The service's text from an error body, with any address on the read URL's host and any encoded sharing link replaced by `redacted`.
+ * The service's text from an error body, with any address on the read URL's host or on the host that answered, and any encoded sharing link, replaced by `redacted`.
  */
-function serviceTextOf(body: string | undefined, readUrl: string): string | undefined {
+function serviceTextOf(body: string | undefined, readUrl: string, finalUrl?: string): string | undefined {
   const text = extractServiceError(body);
   if (!text) {
     return text;
   }
 
-  const encoded = text.replace(/u![A-Za-z0-9_-]+/g, 'redacted');
-  const host = URL.canParse(readUrl) ? new URL(readUrl).hostname : '';
-  if (!host) {
-    return encoded;
-  }
-
+  const hosts = [readUrl, finalUrl].map((url) => (url && URL.canParse(url) ? new URL(url).hostname : '')).filter(Boolean);
   // A slash may arrive JSON-escaped when the body was too long to parse.
-  const address = new RegExp(`https?:\\\\?/\\\\?/${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s"<>]*`, 'gi');
-  return encoded.replace(address, 'redacted');
+  return hosts.reduce(
+    (redacted, host) => redacted.replace(new RegExp(`https?:\\\\?/\\\\?/${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s"<>]*`, 'gi'), 'redacted'),
+    text.replace(/u![A-Za-z0-9_-]+/g, 'redacted')
+  );
 }
 
 /** Whether a response came from a different host than the one requested. An unknown final URL counts as the same host. */
