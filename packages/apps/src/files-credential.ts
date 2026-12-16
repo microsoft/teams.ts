@@ -30,7 +30,10 @@ export function selectFilesCredential(options: {
 
   if (agenticIdentity) {
     // The activity's tenant is passed alongside the identity: `AgenticIdentity.tenantId` is optional, and without this the acquisition would fall back to the app's *configured* tenant, which for a multi-tenant app is not necessarily the tenant this activity arrived from.
-    return as('agenticUser', async () => (await getAgenticGraphToken(agenticIdentity, tenantId))?.toString());
+    return {
+      ...as('agenticUser', async () => (await getAgenticGraphToken(agenticIdentity, tenantId))?.toString()),
+      agenticAppInstance: !agenticIdentity.agenticUserId,
+    };
   }
 
   // `tenantId` is passed through unresolved: `getAppGraphToken` resolves activity tenant, then the bot's configured

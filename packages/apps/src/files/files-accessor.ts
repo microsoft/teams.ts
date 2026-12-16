@@ -8,7 +8,7 @@ import {
 } from '@microsoft/teams.api';
 import { Client as HttpClient, ILogger } from '@microsoft/teams.common';
 
-import { BotApiCredential, GraphCredential, isGraphRouteOpen, isUnderServiceUrl } from './download';
+import { BotApiCredential, GraphCredential, isAgenticUserTurn, isGraphRouteOpen, isUnderServiceUrl } from './download';
 import { IncomingFile } from './incoming-file';
 import {
   formatFromContentType,
@@ -202,16 +202,19 @@ export class FilesAccessor implements IFilesAccessor {
     const contentUrl = typeof attachment.contentUrl === 'string' ? attachment.contentUrl : undefined;
     const name = attachment.name;
 
-    // The Agentic User shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment rather than an agentic one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+    // On a turn that isn't an agentic user's, the Graph route takes only this shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
     const declaresDownloadUrl =
       typeof attachment.content === 'object' && attachment.content !== null && 'downloadUrl' in attachment.content;
     const isAgenticShape = content !== undefined && !declaresDownloadUrl;
 
-    // `downloadUrl` is fetched directly. A `contentUrl` without one is the agentic user case and resolves through Graph, only where `isGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `download()` on scope. The `downloadUrl` branch keeps its existing scope behaviour.
+    // On an agentic user's turn a file is read through Graph via its `contentUrl`, so it is listed whether or not it has a `downloadUrl`.
+    // Otherwise `downloadUrl` is fetched directly, and a `contentUrl` without one resolves through Graph, only where `isGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `download()` on scope. The `downloadUrl` branch keeps its existing scope behaviour.
+    const actor = this.credential?.actor;
     const hasLocator = Boolean(downloadUrl || contentUrl);
     const canFetch =
-      Boolean(downloadUrl) ||
-      (isGraphRouteOpen(scope, this.credential?.actor) && isAgenticShape && Boolean(contentUrl));
+      isAgenticUserTurn(this.credential)
+        ? content !== undefined && Boolean(contentUrl) && isGraphRouteOpen(scope, actor)
+        : Boolean(downloadUrl) || (isGraphRouteOpen(scope, actor) && isAgenticShape && Boolean(contentUrl));
 
     if (!canFetch || !name) {
       // Split by cause: a malformed attachment is a real defect, while an out-of-scope file is expected noise.
@@ -219,6 +222,8 @@ export class FilesAccessor implements IFilesAccessor {
         this.log.warn(
           `skipping file.download.info attachment at index ${index}; missing ${!name ? 'name' : 'a download or content URL'}`
         );
+      } else if (isAgenticUserTurn(this.credential) && !contentUrl) {
+        this.log.debug(`skipping file.download.info attachment at index ${index}; it has no content URL`);
       } else {
         this.log.debug(
           `skipping file.download.info attachment at index ${index}; '${scope}' scope files are not fetchable yet`

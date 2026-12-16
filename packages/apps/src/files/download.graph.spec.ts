@@ -9,11 +9,11 @@ const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/down
 
 /** Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred. */
 function recordingFetch(responses: Array<{ status: number; body?: string }>) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; headers?: Record<string, string> }> = [];
   let i = 0;
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], headers: init?.headers });
     const next = responses[Math.min(i++, responses.length - 1)];
     return new Response(next.status === 200 ? (next.body ?? 'bytes') : (next.body ?? null), {
       status: next.status,
@@ -40,6 +40,31 @@ describe('graphShare fetch path', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
     expect(opened.contentType).toBe('application/pdf');
+  });
+
+  it('asks Graph to return the bytes directly, in a Prefer header, on an Agentic User turn', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer agent-token', Prefer: 'useGraphUrl' });
+  });
+
+  it('sends no Prefer header on an app turn\'s Graph read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: appCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer app-token' });
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch });
+
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
 
   it('addresses the sovereign host, with the API version, when the credential carries one', async () => {
@@ -284,14 +309,14 @@ describe('the Graph route outside personal scope', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('keeps the scope error for a file carrying a downloadUrl, even for an Agentic User', async () => {
+  it('keeps the scope error for a file carrying a downloadUrl on an app turn', async () => {
     // Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated outside `personal`.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await expect(
       openFileStream(target({ scope: 'groupChat', downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
         fetch,
-        credential: agenticCredential,
+        credential: appCredential,
       })
     ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope: 'groupChat' });
     expect(calls).toHaveLength(0);
@@ -410,49 +435,83 @@ describe('an expired pre-authorized URL', () => {
 
 });
 
-/**
- * Guards an identity switch that cannot happen yet.
- *
- * The agentic credential is reached only through the "no downloadUrl" arm, and that arm fires for every agent solely
- * because the platform does not send agents a downloadUrl. If that changes, the bytes still arrive and nothing throws,
- * but they are fetched unauthenticated, so the only trace of the identity switch is in someone's audit log. These
- * tests are the only thing keeping the warning alive, since no real activity can reach the branch.
- */
-describe('agentic turn carrying a pre-authorized URL', () => {
-  const logger = () => {
-    const warnings: string[] = [];
-    return {
-      warnings,
-      log: { warn: (m: string) => warnings.push(m), debug: () => {}, info: () => {}, error: () => {} } as any,
-    };
-  };
+describe('a file carrying both a downloadUrl and a contentUrl', () => {
+  const instanceCredential: GraphCredential = { actor: 'agenticUser', token: async () => undefined, agenticAppInstance: true };
 
-  it('warns that the bytes are not attributed to the agentic user', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+  it('reads a contentUrl-only file in group chat and channel through Graph on an agentic app instance turn, with no Prefer header', async () => {
+    for (const scope of ['groupChat', 'channel'] as ConversationType[]) {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      await openFileStream(target({ scope, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: { ...agenticCredential, agenticAppInstance: true },
+      });
+
+      expect(calls).toEqual([
+        {
+          url: expect.stringContaining(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`),
+          authorization: 'Bearer agent-token',
+          headers: { Authorization: 'Bearer agent-token' },
+        },
+      ]);
+    }
+  });
+
+  it('reads it from the downloadUrl on an agentic app instance turn, without a token or a Prefer header, and never goes to Graph', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
       fetch,
-      credential: agenticCredential,
-      log,
+      credential: instanceCredential,
     });
 
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain('not attributed to the agentic user');
+    expect(calls).toEqual([{ url: DOWNLOAD_URL, authorization: undefined, headers: undefined }]);
   });
 
-  it('stays silent for the app credential, which is the ordinary traditional-bot path', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+  it('reads it through Graph on an Agentic User turn, in every scope that turn supports, and never requests the downloadUrl', async () => {
+    for (const scope of ['personal', 'groupChat', 'channel'] as ConversationType[]) {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      await openFileStream(target({ scope, downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: agenticCredential,
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
+      expect(calls[0].authorization).toBe('Bearer agent-token');
+    }
+  });
+
+  it('reads the downloadUrl directly on an app turn, with no Prefer header', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
       fetch,
       credential: appCredential,
-      log,
     });
 
-    expect(warnings).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
+
+  it('fails on an Agentic User turn when the file has no contentUrl, before any request', async () => {
+    for (const scope of ['personal', 'groupChat', 'channel'] as ConversationType[]) {
+      for (const downloadUrl of [DOWNLOAD_URL, undefined]) {
+        const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+        await expect(
+          openFileStream(target({ scope, downloadUrl }), { fetch, credential: agenticCredential })
+        ).rejects.toThrow('cannot download file: no content URL is available');
+        expect(calls).toHaveLength(0);
+      }
+    }
+  });
+
+});
+
+describe('a Graph error body', () => {
   it('stops reading an oversized error body instead of buffering it whole', async () => {
     // The limit bounds what is retained, so trimming after the read would still let the whole body be buffered first.
     // A stream is used rather than a string so what the reader consumed is observable: `Response.text()` would drain
@@ -487,5 +546,4 @@ describe('agentic turn carrying a pre-authorized URL', () => {
       openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential })
     ).rejects.toMatchObject({ details: expect.stringMatching(/\.\.\.$/) });
   });
-
 });

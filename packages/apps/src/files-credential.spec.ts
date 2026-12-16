@@ -39,6 +39,16 @@ describe('selectFilesCredential', () => {
     expect(await credential.token()).toBe('agentic-token');
   });
 
+  it('marks an agentic identity with no agentic user ID as an agentic app instance, and one with an agentic user ID as not', () => {
+    const args = { tenantId: 'tenant-1', getAppGraphToken: async () => null, getAgenticGraphToken: async () => null };
+
+    expect(selectFilesCredential({ ...args, agenticIdentity: { ...AGENTIC, agenticUserId: undefined } })).toMatchObject({
+      actor: 'agenticUser',
+      agenticAppInstance: true,
+    });
+    expect(selectFilesCredential({ ...args, agenticIdentity: AGENTIC }).agenticAppInstance).toBe(false);
+  });
+
   it('never falls back to the app token for an agentic identity', async () => {
     // An app token sees a different set than what was shared with the agent, so a silent fallback would 403 on exactly the agent's own files.
     const getAppGraphToken = jest.fn(async () => token('app-token'));

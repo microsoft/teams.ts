@@ -15,6 +15,9 @@ import {
 import { buildDriveItemContentUrl } from './graph-share';
 import { AttachmentStyle } from './types';
 
+/** The `Prefer` value sent on Graph reads on an agentic user's turn. */
+const AGENTIC_USER_GRAPH_PREFER = 'useGraphUrl';
+
 /** How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter. */
 const ERROR_BODY_LIMIT = 2048;
 
@@ -154,7 +157,14 @@ export type GraphCredential = {
    * Carried alongside the token so a new code path cannot wire the token through and forget its destination.
    */
   baseUrlRoot?: string;
+  /** Whether the turn is an agentic app instance's: an agentic recipient with no agentic user ID. */
+  agenticAppInstance?: boolean;
 };
+
+/** Whether `credential` is an agentic user's, and not an agentic app instance's. */
+export function isAgenticUserTurn(credential: GraphCredential | undefined): boolean {
+  return credential?.actor === 'agenticUser' && !credential.agenticAppInstance;
+}
 
 /**
  * The Bot API token for reading inline images, and the identity it belongs to.
@@ -258,7 +268,7 @@ type TransportResponse = {
 };
 
 /**
- * Whether a file that arrived with only a `contentUrl` may be read through Graph in this scope, as this actor.
+ * Whether a file may be read through Graph via its `contentUrl` in this scope, as this actor.
  *
  * Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on its `contentUrl` is always one `download()` will open. `personal` is open to every actor. `groupChat` and `channel` are open only to an agentic user, the only identity the platform delivers files to there at this time. Any other scope stays closed.
  */
@@ -273,7 +283,7 @@ export function isGraphRouteOpen(scope: ConversationType, actor: FileActor | und
 /**
  * Open a byte stream for an inbound file, keyed on its conversation scope so every scope's receive path extends this one place rather than branching in callers.
  *
- * `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, each carrying just a `contentUrl`, so they open only through Graph, as {@link isGraphRouteOpen} decides. Everything else throws {@link FileScopeNotSupportedError}.
+ * On an agentic user's turn, a file opens through Graph via its `contentUrl`, in the scopes {@link isGraphRouteOpen} allows. Otherwise `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, each carrying just a `contentUrl`, so they open only through Graph, as {@link isGraphRouteOpen} decides. Everything else throws {@link FileScopeNotSupportedError}.
  */
 export async function openFileStream(
   target: FileFetchTarget,
@@ -282,6 +292,10 @@ export async function openFileStream(
   // Inline images live on the Bot API, so neither file route nor its scope restriction applies.
   if (target.attachmentStyle === 'inlineImage') {
     return openInlineImageStream(target, options);
+  }
+
+  if (isAgenticUserTurn(options?.credential)) {
+    return openAgenticFileStream(target, options);
   }
 
   if (target.scope === 'personal') {
@@ -296,26 +310,35 @@ export async function openFileStream(
   throw new FileScopeNotSupportedError(target.scope);
 }
 
+/** Read a file on an agentic user's turn, through Graph via its `contentUrl`, as the agentic user. */
+async function openAgenticFileStream(
+  target: FileFetchTarget,
+  options?: OpenFileStreamOptions
+): Promise<OpenedFileStream> {
+  if (!isGraphRouteOpen(target.scope, 'agenticUser')) {
+    throw new FileScopeNotSupportedError(target.scope);
+  }
+
+  if (!target.contentUrl) {
+    throw new Error('cannot download file: no content URL is available');
+  }
+
+  return openGraphFileStream(target, target.contentUrl, options);
+}
+
 async function openPersonalFileStream(
   target: FileFetchTarget,
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
   const url = target.downloadUrl;
 
-  // The Agentic User case: a browsable `contentUrl` arrives in place of a `downloadUrl`, so Graph is the only route to the bytes.
+  // A browsable `contentUrl` arrives in place of a `downloadUrl`, so Graph is the only route to the bytes.
   if (!url) {
     if (!target.contentUrl) {
       throw new Error('cannot download personal file: no download URL is available');
     }
 
     return openGraphFileStream(target, target.contentUrl, options);
-  }
-
-  // Unreachable today: the platform's agentic path never sets a download URL, which is the only reason the arm above always fires for an agent. If that ever changes, the bytes still arrive and nothing fails, but they are fetched unauthenticated and attributed to nobody, so the switch away from the agent's own identity would be invisible except in an audit log. Warn rather than reroute: rerouting would ignore a working URL, which is the escalation the automatic-credential rule exists to prevent.
-  if (options?.credential?.actor === 'agenticUser') {
-    options.log?.warn(
-      'an agentic turn received a file carrying a pre-authorized download URL, which the platform did not previously send to agents. The SDK is using that URL, so these bytes are not attributed to the agentic user.'
-    );
   }
 
   if (!/^https:\/\//i.test(url)) {
@@ -361,7 +384,7 @@ async function openGraphFileStream(
 
   const url = buildDriveItemContentUrl(sharingUrl, options?.credential?.baseUrlRoot);
   options?.log?.debug(`resolving bytes through Graph /shares as '${actor}'`);
-  const response = await requestFile(url, options, token);
+  const response = await requestFile(url, options, token, isAgenticUserTurn(options?.credential) ? { Prefer: AGENTIC_USER_GRAPH_PREFER } : undefined);
 
   if (response.status === 401 || response.status === 403) {
     // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
@@ -513,19 +536,21 @@ function carriesNoGraphPermissions(token: string): boolean {
 async function requestFile(
   url: string,
   options?: OpenFileStreamOptions,
-  bearer?: string
+  bearer?: string,
+  headers?: Record<string, string>
 ): Promise<TransportResponse> {
   if (options?.fetch) {
+    const sent = { ...headers, ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) };
     return fromFetchResponse(
       await options.fetch(url, {
         signal: options.signal,
-        ...(bearer ? { headers: { Authorization: `Bearer ${bearer}` } } : {}),
+        ...(Object.keys(sent).length ? { headers: sent } : {}),
       })
     );
   }
 
   if (options?.httpClient) {
-    return requestViaHttpClient(url, options.httpClient, options.signal, bearer);
+    return requestViaHttpClient(url, options.httpClient, options.signal, bearer, headers);
   }
 
   throw new Error('cannot download file: no HTTP client is available');
@@ -535,7 +560,8 @@ async function requestViaHttpClient(
   url: string,
   client: HttpClient,
   signal?: AbortSignal,
-  bearer?: string
+  bearer?: string,
+  headers?: Record<string, string>
 ): Promise<TransportResponse> {
   const originalHost = new URL(url).host.toLowerCase();
   const response = await client.get<Readable>(url, {
@@ -543,7 +569,7 @@ async function requestViaHttpClient(
     signal,
     // No bearer means the pre-authorized path, whose URL carries its own credential and can be rejected if a bot token rides along. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
     token: () => bearer,
-    headers: { Authorization: bearer ? `Bearer ${bearer}` : undefined },
+    headers: { ...headers, Authorization: bearer ? `Bearer ${bearer}` : undefined },
     // We map 401/403 onto typed errors ourselves, so keep axios from throwing first.
     validateStatus: () => true,
     // Storage answers with a 302 to the host actually holding the bytes, so redirects have to be followed. They must not be followed *down* to plaintext: an `https` to `http` hop would put the file's bytes on the wire in the clear.
