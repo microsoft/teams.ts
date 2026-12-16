@@ -6,6 +6,8 @@ import {
 } from '@microsoft/teams.api';
 import { ConsoleLogger } from '@microsoft/teams.common';
 
+import { selectFilesCredential } from '../files-credential';
+
 import { GraphCredential } from './download';
 import { FilesAccessor } from './files-accessor';
 
@@ -207,6 +209,21 @@ describe('FilesAccessor with no downloadUrl', () => {
     });
 
     expect(await new FilesAccessor(activityWith([attachment]), log, undefined, instanceCredential).list()).toHaveLength(1);
+  });
+
+  it('surfaces an attachment for a recipient whose role is agenticUser, as on an agentic user ID turn', async () => {
+    const credential = selectFilesCredential({
+      recipient: { role: 'agenticUser' },
+      getAppGraphToken: async () => null,
+      getAgenticGraphToken: async () => null,
+    });
+    const wrongTypedDownloadUrl = agenticAttachment({
+      content: { downloadUrl: 42, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
+    } as unknown as Partial<Attachment>);
+
+    expect(
+      await new FilesAccessor(activityWith([wrongTypedDownloadUrl], 'groupChat'), log, undefined, credential).list()
+    ).toHaveLength(1);
   });
 
   it('opens the Graph route for content that parsed and declares no downloadUrl', async () => {

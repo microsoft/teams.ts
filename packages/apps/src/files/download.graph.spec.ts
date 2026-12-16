@@ -6,6 +6,8 @@ import forge from 'node-forge';
 import { ConversationType } from '@microsoft/teams.api';
 import { Client as HttpClient } from '@microsoft/teams.common';
 
+import { selectFilesCredential } from '../files-credential';
+
 import { collectStream, openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
@@ -467,6 +469,20 @@ describe('an expired pre-authorized URL', () => {
 });
 
 describe('a file carrying both a downloadUrl and a contentUrl', () => {
+  it('fails with a credential error, before any request, for a recipient whose role is agenticUser but has no agentic IDs', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const credential = selectFilesCredential({
+      recipient: { role: 'agenticUser' },
+      getAppGraphToken: async () => null,
+      getAgenticGraphToken: async () => null,
+    });
+
+    await expect(
+      openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch, credential })
+    ).rejects.toMatchObject({ constructor: FileCredentialError, actor: 'agenticUser' });
+    expect(calls).toHaveLength(0);
+  });
+
   const instanceCredential: GraphCredential = { actor: 'agenticUser', token: async () => undefined, agenticAppInstance: true };
 
   it('reads a contentUrl-only file in group chat and channel through Graph on an agentic app instance turn, with no Prefer header', async () => {
