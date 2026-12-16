@@ -14,10 +14,10 @@ const WEBP = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x4
 const UNKNOWN = new Uint8Array([0x42, 0x4d, 0, 0, 0, 0]);
 
 function recordingFetch(response: { status: number; body?: BodyInit | null; contentType?: string }) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; prefer?: string }> = [];
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], prefer: init?.headers?.['Prefer'] });
     return new Response(response.body ?? null, {
       status: response.status,
       headers: response.contentType ? { 'content-type': response.contentType } : {},
@@ -54,6 +54,7 @@ describe('inline image download', () => {
     await inlineFile(fetch, { scope: 'channel' }).download();
 
     expect(calls).toEqual([{ url: CONTENT_URL, authorization: 'Bearer bot-api-token' }]);
+    expect(calls[0].prefer).toBeUndefined();
   });
 
   it.each([

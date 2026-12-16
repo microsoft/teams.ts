@@ -1,6 +1,12 @@
-import { ConversationType } from '@microsoft/teams.api';
+import https, { createServer as createHttpsServer } from 'https';
+import { type AddressInfo } from 'net';
 
-import { openFileStream, type FileFetch, type GraphCredential } from './download';
+import forge from 'node-forge';
+
+import { ConversationType } from '@microsoft/teams.api';
+import { Client as HttpClient } from '@microsoft/teams.common';
+
+import { collectStream, openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
 
@@ -15,11 +21,11 @@ const EXPIRED_DOWNLOAD_URL = `https://contoso.sharepoint.com/personal/a/_layouts
 
 /** Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred. */
 function recordingFetch(responses: Array<{ status: number; body?: string }>) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; headers?: Record<string, string> }> = [];
   let i = 0;
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], headers: init?.headers });
     const next = responses[Math.min(i++, responses.length - 1)];
     return new Response(next.status === 200 ? (next.body ?? 'bytes') : (next.body ?? null), {
       status: next.status,
@@ -32,6 +38,31 @@ function recordingFetch(responses: Array<{ status: number; body?: string }>) {
 
 const appCredential: GraphCredential = { actor: 'app', token: async () => 'app-token' };
 const agenticCredential: GraphCredential = { actor: 'agenticUser', token: async () => 'agent-token' };
+
+/** An HTTPS server on 127.0.0.1 with a self-signed certificate that the default agent trusts until it closes. */
+async function trustedHttpsServer(handler: Parameters<typeof createHttpsServer>[1]): Promise<{ root: string; close: () => void }> {
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.validity.notBefore = new Date(Date.now() - 60_000);
+  cert.validity.notAfter = new Date(Date.now() + 3_600_000);
+  cert.setSubject([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setIssuer([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setExtensions([{ name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] }]);
+  cert.sign(keys.privateKey, forge.md.sha256.create());
+  const certPem = forge.pki.certificateToPem(cert);
+  const server = createHttpsServer({ key: forge.pki.privateKeyToPem(keys.privateKey), cert: certPem }, handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const trusted = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = certPem;
+  return {
+    root: `https://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => {
+      https.globalAgent.options.ca = trusted;
+      server.close();
+    },
+  };
+}
 
 function target(over: Partial<{ scope: ConversationType; downloadUrl: string; contentUrl: string }> = {}) {
   return { scope: 'personal' as ConversationType, ...over };
@@ -81,6 +112,23 @@ describe('graphShare fetch path', () => {
     await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
 
     expect(calls[0].authorization).toBe('Bearer agent-token');
+  });
+
+  it('sends a Prefer header on an agentic user\'s Graph read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer agent-token', Prefer: 'useGraphUrl' });
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch });
+
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
 
   it('reports a credential failure before making any request when the token resolves empty', async () => {
@@ -456,6 +504,35 @@ describe('an agentic user\'s turn', () => {
       })
     ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope: 'meeting' });
     expect(calls).toHaveLength(0);
+  });
+
+  it('keeps the token and the Prefer header when Graph redirects to another Graph address', async () => {
+    const seen: Array<{ url?: string; authorization?: string; prefer?: string }> = [];
+    const graph = await trustedHttpsServer((req, res) => {
+      seen.push({ url: req.url, authorization: req.headers.authorization, prefer: String(req.headers.prefer) });
+      if (req.url?.startsWith('/v1.0/shares/')) {
+        res.writeHead(302, { location: '/v1.0/drives/b!1/items/01/content' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      res.end('bytes');
+    });
+
+    try {
+      const opened = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+        httpClient: new HttpClient(),
+        credential: { ...agenticCredential, baseUrlRoot: graph.root },
+      });
+
+      expect(Buffer.from(await collectStream(opened.stream)).toString()).toBe('bytes');
+      expect(seen).toEqual([
+        { url: `/v1.0/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`, authorization: 'Bearer agent-token', prefer: 'useGraphUrl' },
+        { url: '/v1.0/drives/b!1/items/01/content', authorization: 'Bearer agent-token', prefer: 'useGraphUrl' },
+      ]);
+    } finally {
+      graph.close();
+    }
   });
 });
 

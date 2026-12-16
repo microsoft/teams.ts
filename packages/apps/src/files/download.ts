@@ -46,6 +46,9 @@ import {
 import { buildDriveItemContentUrl } from './graph-share';
 import { AttachmentStyle } from './types';
 
+/** The `Prefer` value sent on Graph reads on an agentic user's turn. */
+const AGENTIC_USER_GRAPH_PREFER = 'useGraphUrl';
+
 /** How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter. */
 const ERROR_BODY_LIMIT = 2048;
 
@@ -644,7 +647,7 @@ async function openGraphFileStream(
 
   const url = buildDriveItemContentUrl(sharingUrl, options?.credential?.baseUrlRoot);
   options?.log?.debug(`resolving bytes through Graph /shares as '${actor}'`);
-  const response = await requestFile(url, options, token);
+  const response = await requestFile(url, options, token, { Prefer: AGENTIC_USER_GRAPH_PREFER });
 
   if (response.status === 401 || response.status === 403) {
     // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
@@ -976,19 +979,21 @@ function carriesNoGraphPermissions(token: string): boolean {
 async function requestFile(
   url: string,
   options?: OpenFileStreamOptions,
-  bearer?: string
+  bearer?: string,
+  headers?: Record<string, string>
 ): Promise<TransportResponse> {
   if (options?.fetch) {
+    const sent = { ...headers, ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) };
     return fromFetchResponse(
       await options.fetch(url, {
         signal: options.signal,
-        ...(bearer ? { headers: { Authorization: `Bearer ${bearer}` } } : {}),
+        ...(Object.keys(sent).length ? { headers: sent } : {}),
       })
     );
   }
 
   if (options?.httpClient) {
-    return requestViaHttpClient(url, options.httpClient, options.signal, bearer);
+    return requestViaHttpClient(url, options.httpClient, options.signal, bearer, headers);
   }
 
   throw new Error('cannot download file: no HTTP client is available');
@@ -1047,7 +1052,8 @@ async function requestViaHttpClient(
   url: string,
   client: HttpClient,
   signal?: AbortSignal,
-  bearer?: string
+  bearer?: string,
+  headers?: Record<string, string>
 ): Promise<TransportResponse> {
   const originalHost = new URL(url).host.toLowerCase();
   const response = await client.get<Readable>(url, {
@@ -1055,7 +1061,7 @@ async function requestViaHttpClient(
     signal,
     // Send only `bearer`, or nothing. The shared client's own token must not ride along to file storage. `token` only suppresses the token-derived header, so a client-configured default `Authorization` must be overridden too, or `withConfig` merges it in and sends it to third-party storage.
     token: () => bearer,
-    headers: { Authorization: bearer ? `Bearer ${bearer}` : undefined },
+    headers: { ...headers, Authorization: bearer ? `Bearer ${bearer}` : undefined },
     // We map 401/403 onto typed errors ourselves, so keep axios from throwing first.
     validateStatus: () => true,
     // Storage answers with a 302 to the host actually holding the bytes, so redirects have to be followed. They must not be followed *down* to plaintext: an `https` to `http` hop would put the file's bytes on the wire in the clear.
