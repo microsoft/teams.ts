@@ -98,7 +98,7 @@ describe('graphShare fetch path', () => {
     expect(calls[0].authorization).toBe('Bearer agent-token');
   });
 
-  it('asks Graph to redeem the link and return the bytes directly, in one Prefer header', async () => {
+  it('asks Graph to redeem the link and keep the download on Graph, in one Prefer header', async () => {
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
@@ -1134,7 +1134,7 @@ describe('an agentic user\'s file read by its sharing link', () => {
     it.each([
       ['the link', LINK, linkAddress, REDACTED_SOURCE_URL],
       ['the contentUrl', undefined, contentUrlAddress, contentUrlAddress],
-    ])('reads %s when Graph returns the bytes directly', async (_, downloadUrl, address, sourceUrl) => {
+    ])('reads %s when Graph answers without a redirect', async (_, downloadUrl, address, sourceUrl) => {
       const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
       const opened = await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
@@ -1147,7 +1147,7 @@ describe('an agentic user\'s file read by its sharing link', () => {
     it.each([
       ['the link', LINK, linkAddress, REDACTED_SOURCE_URL],
       ['the contentUrl', undefined, contentUrlAddress, contentUrlAddress],
-    ])('reads %s through the HTTP client when Graph returns the bytes directly', async (_, downloadUrl, address, sourceUrl) => {
+    ])('reads %s through the HTTP client when Graph answers without a redirect', async (_, downloadUrl, address, sourceUrl) => {
       const { client, configs } = recordingClient();
 
       const opened = await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { httpClient: client, credential: agenticCredential });
