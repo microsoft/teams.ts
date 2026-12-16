@@ -318,6 +318,16 @@ describe('file download via HttpClient', () => {
     expect(transport.requests).toHaveLength(1);
     expect(transport.lastRequest.url).toContain(`/shares/${encodeSharingUrl(contentUrl)}/driveItem/content`);
     expect(String(transport.header('Authorization'))).toContain('agent-token');
+    expect(transport.header('Prefer')).toBe('useGraphUrl');
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const transport = new CapturingTransport(200, 'hi');
+    const client = new HttpClient({ middlewares: [transport] });
+
+    await fileWith(client).download();
+
+    expect(transport.header('Prefer')).toBeUndefined();
   });
 
   describe('redirect safety', () => {
@@ -376,6 +386,19 @@ describe('file download via HttpClient', () => {
       beforeRedirect(redirect);
 
       expect(redirect.headers).not.toHaveProperty('authorization');
+    });
+
+    it('keeps other headers, such as Prefer, on a redirect to another host', async () => {
+      const beforeRedirect = await capturedBeforeRedirect();
+      const redirect = {
+        protocol: 'https:',
+        host: 'storage.example',
+        headers: { Authorization: 'test-credential', Prefer: 'useGraphUrl' },
+      };
+
+      beforeRedirect(redirect);
+
+      expect(redirect.headers).toEqual({ Prefer: 'useGraphUrl' });
     });
 
     it('keeps Authorization on a redirect that stays on the original host', async () => {
