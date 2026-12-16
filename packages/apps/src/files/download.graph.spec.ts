@@ -114,7 +114,7 @@ describe('graphShare fetch path', () => {
     expect(calls[0].authorization).toBe('Bearer agent-token');
   });
 
-  it('asks Graph to return the bytes directly, in a Prefer header', async () => {
+  it('sends a Prefer header on an agentic user\'s Graph read', async () => {
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
