@@ -73,7 +73,7 @@ Image bytes are sent inline as a data URI rather than as a link, so the download
 A file arrives as metadata, not as bytes. Which route turns that metadata into bytes depends on who is reading it.
 
 - **A bot reads through the download URL.** Teams provides a URL on the attachment and the SDK fetches it directly, shown in this example. It sends a SharePoint token for the bot with the request when it can get one (see [Setup](#setup)). Without one, it only fetches a pre-authorized download URL.
-- **An agentic user reads through Microsoft Graph.** The SDK resolves the file through Graph's `/shares` endpoint using the agentic user's token.
+- **An agentic user reads through Microsoft Graph.** The SDK resolves the file through Graph's `/shares` endpoint using the agentic user's token. When the attachment carries the file's sharing link in `downloadUrl`, the SDK reads the file through that link, and reads `contentUrl` once if Graph refuses the link read with a 400, 403 or 404.
 - **A pasted image reads through the Bot API.** The SDK downloads it with the same token the app uses to reply in that conversation, not Graph. Some image formats, such as BMP and AVIF, cannot be converted by the Teams service, so Teams shows a placeholder, and they cannot be downloaded. For those, `download()` throws `InlineImageTransformationError`. Teams saves a pasted GIF as a static PNG, so it is listed as `.gif` and `image/gif` but downloads as a PNG.
 
 ### The download URL expires, and that is final
@@ -88,7 +88,7 @@ Not every refusal means the URL expired. When the bot sent its SharePoint token,
 
 Sideloading this sample will not reach an agentic user. An agentic user receives activities on its blueprint's notification URL rather than at your bot endpoint, and needs a Graph file permission consented on that blueprint by an administrator. If you have one, point its notification URL at this sample. To provision one, see the [Microsoft Agent 365 documentation](https://learn.microsoft.com/microsoft-agent-365/) and [inheritable permissions](https://learn.microsoft.com/entra/agent-id/concept-inheritable-permissions).
 
-Unlike the sideloaded 1:1 bot, an agentic user also receives files in group chats and channels, from messages that @mention it. The handler code is unchanged: `list()` then `download()`, with the SDK selecting the agentic user's token rather than the app's. A failed Graph read raises `FileCredentialError` when no credential was available, or `FileAccessError` when the service refused. Both name the identity involved and link its permissions documentation.
+Unlike the sideloaded 1:1 bot, an agentic user also receives files in group chats and channels, from messages that @mention it. The handler code is unchanged: `list()` then `download()`, with the SDK selecting the agentic user's token rather than the app's. A failed Graph read raises `FileCredentialError` when no credential was available, or `FileAccessError` when the service refused. Both name the identity involved and link its permissions documentation. Any other failed status raises `FileDownloadError`, with Graph's own text in `details`.
 
 ## Limits
 
