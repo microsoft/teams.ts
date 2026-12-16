@@ -1483,6 +1483,43 @@ describe('Graph\'s text on an agentic user\'s link read', () => {
     expect(cause.details).toContain('redacted');
   });
 
+  it('drops an error code that isn\'t a plain identifier, everywhere the code would appear', async () => {
+    const warnings: string[] = [];
+    const log = { warn: (message: string) => warnings.push(message), debug: () => undefined } as unknown as ILogger;
+    const code = `${encodeSharingUrl(LINK_WITH_QUERY)}\nforged`;
+    const fetch: FileFetch = async () => new Response(JSON.stringify({ error: { code, message: 'Not found' } }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+    const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential, log }).catch((err: unknown) => err);
+
+    const cause = (error as Error).cause as FileDownloadError;
+    expect((error as FileDownloadError).errorCode).toBeUndefined();
+    expect(cause.errorCode).toBeUndefined();
+    for (const text of [(error as Error).message, cause.message, ...warnings]) {
+      expect(text).not.toContain(', code ');
+      expect(text).not.toContain('\n');
+      expect(text).not.toContain(encodeSharingUrl(LINK_WITH_QUERY));
+    }
+    expect(warnings).toEqual([expect.stringContaining('(status 404)')]);
+  });
+
+  it.each([
+    ['a plain code', 'item.Not_Found-1', true],
+    ['a 64-character code', 'a'.repeat(64), true],
+    ['a 65-character code', 'a'.repeat(65), false],
+  ])('keeps %s only when it is identifier-shaped', async (_, code, kept) => {
+    const warnings: string[] = [];
+    const log = { warn: (message: string) => warnings.push(message), debug: () => undefined } as unknown as ILogger;
+    const fetch: FileFetch = async () => new Response(JSON.stringify({ error: { code, message: 'Not found' } }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+    const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential, log }).catch((err: unknown) => err);
+
+    const cause = (error as Error).cause as FileDownloadError;
+    expect(cause.errorCode).toBe(kept ? code : undefined);
+    for (const text of [cause.message.replace(/\(service said: .*\)/, ''), ...warnings]) {
+      expect(text.includes(`code ${code}`)).toBe(kept);
+    }
+  });
+
   it('replaces the link in a 403\'s details too', async () => {
     const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), {
       fetch: graphSays(403, `The Web application at ${LINK_WITH_QUERY} could not be found.`, 403),

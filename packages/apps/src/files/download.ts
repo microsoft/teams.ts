@@ -473,7 +473,7 @@ async function readLinkFallingBackToContentUrl(
   span: Span,
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
-  const linkRead = graphRead(APP_FILES_DOWNLOAD_ROUTE.link, true);
+  const linkRead = graphRead(APP_FILES_DOWNLOAD_ROUTE.link);
   try {
     const opened = await openGraphFileStream(target, link, linkRead, options);
     recordOnSpan(span, linkRead);
@@ -503,10 +503,10 @@ async function readLinkFallingBackToContentUrl(
 }
 
 /** What one Graph read recorded: the counter's attributes, and the service's error code, which goes on the span only. */
-type GraphRead = { attributes: Attributes; errorCode?: string; isSharingLink: boolean };
+type GraphRead = { attributes: Attributes; errorCode?: string };
 
-function graphRead(route: AppFilesDownloadRoute, isSharingLink: boolean): GraphRead {
-  return { attributes: { [APP_ATTRIBUTE_NAMES.filesDownloadRoute]: route }, isSharingLink };
+function graphRead(route: AppFilesDownloadRoute): GraphRead {
+  return { attributes: { [APP_ATTRIBUTE_NAMES.filesDownloadRoute]: route } };
 }
 
 /** Puts a read's attributes on the span, so the span describes the read that produced the result. */
@@ -524,7 +524,7 @@ async function readRecordingOnSpan(
   span: Span,
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
-  const read = graphRead(route, false);
+  const read = graphRead(route);
   try {
     return await openGraphFileStream(target, sharingUrl, read, options);
   } finally {
@@ -823,7 +823,9 @@ async function readGraphResponse(
     // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access or download error.
     throwIfCancelled(options?.signal);
     const details = serviceTextOf(body, sharingUrl, response.finalUrl);
-    const errorCode = extractServiceErrorCode(body);
+    // Only a plain identifier is kept, since the code reaches the message, the log and the span as Graph sent it.
+    const code = extractServiceErrorCode(body);
+    const errorCode = code && /^[A-Za-z0-9._-]{1,64}$/.test(code) ? code : undefined;
     read.errorCode = errorCode;
 
     if (response.status === 401 || response.status === 403) {
@@ -846,7 +848,7 @@ async function readGraphResponse(
   }
 
   const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
-  const sourceUrl = read.isSharingLink ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
+  const sourceUrl = read.attributes[APP_ATTRIBUTE_NAMES.filesDownloadRoute] === APP_FILES_DOWNLOAD_ROUTE.link ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
   return { stream: response.stream, sourceUrl, contentType };
 }
 

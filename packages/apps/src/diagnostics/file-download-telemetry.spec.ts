@@ -1012,6 +1012,15 @@ describe('file download and getAppToken telemetry', () => {
         ]);
       });
 
+      it.each([
+        ['a 64-character code', 'a'.repeat(64), true],
+        ['a 65-character code', 'a'.repeat(65), false],
+      ])('records %s on the span only when it is kept', async (_, code, kept) => {
+        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 401, body: jsonError(code) }, { status: 200 }), credential: agentic });
+
+        expect((await finishedSpans())[0].attributes['files.download.error_code']).toBe(kept ? code : undefined);
+      });
+
       it('records a failed read with no message, exception or service text on the span', async () => {
         await download(
           { downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL },
