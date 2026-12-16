@@ -473,7 +473,7 @@ async function readLinkFallingBackToContentUrl(
   span: Span,
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
-  const linkRead = graphRead(APP_FILES_DOWNLOAD_ROUTE.link);
+  const linkRead = graphRead(APP_FILES_DOWNLOAD_ROUTE.link, true);
   try {
     const opened = await openGraphFileStream(target, link, linkRead, options);
     recordOnSpan(span, linkRead);
@@ -505,8 +505,8 @@ async function readLinkFallingBackToContentUrl(
 /** What one Graph read recorded: the counter's attributes, and the service's error code, which goes on the span only. */
 type GraphRead = { attributes: Attributes; errorCode?: string; isSharingLink: boolean };
 
-function graphRead(route: AppFilesDownloadRoute): GraphRead {
-  return { attributes: { [APP_ATTRIBUTE_NAMES.filesDownloadRoute]: route }, isSharingLink: route === APP_FILES_DOWNLOAD_ROUTE.link };
+function graphRead(route: AppFilesDownloadRoute, isSharingLink: boolean): GraphRead {
+  return { attributes: { [APP_ATTRIBUTE_NAMES.filesDownloadRoute]: route }, isSharingLink };
 }
 
 /** Puts a read's attributes on the span, so the span describes the read that produced the result. */
@@ -524,7 +524,7 @@ async function readRecordingOnSpan(
   span: Span,
   options?: OpenFileStreamOptions
 ): Promise<OpenedFileStream> {
-  const read = graphRead(route);
+  const read = graphRead(route, false);
   try {
     return await openGraphFileStream(target, sharingUrl, read, options);
   } finally {
@@ -822,7 +822,7 @@ async function readGraphResponse(
     const body = await response.readText();
     // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access or download error.
     throwIfCancelled(options?.signal);
-    const details = serviceTextOf(body, read, sharingUrl);
+    const details = serviceTextOf(body, sharingUrl);
     const errorCode = extractServiceErrorCode(body);
     read.errorCode = errorCode;
 
@@ -851,17 +851,16 @@ async function readGraphResponse(
 }
 
 /**
- * The service's text from an error body.
- * On a sharing link read, any address on the link's host and any encoded sharing link are replaced by `redacted`.
+ * The service's text from an error body, with any address on the read URL's host and any encoded sharing link replaced by `redacted`.
  */
-function serviceTextOf(body: string | undefined, read: GraphRead, link: string): string | undefined {
+function serviceTextOf(body: string | undefined, readUrl: string): string | undefined {
   const text = extractServiceError(body);
-  if (!text || !read.isSharingLink) {
+  if (!text) {
     return text;
   }
 
   const encoded = text.replace(/u![A-Za-z0-9_-]+/g, 'redacted');
-  const host = URL.canParse(link) ? new URL(link).hostname : '';
+  const host = URL.canParse(readUrl) ? new URL(readUrl).hostname : '';
   if (!host) {
     return encoded;
   }

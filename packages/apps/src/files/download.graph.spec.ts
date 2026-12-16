@@ -1415,12 +1415,33 @@ describe('Graph\'s text on an agentic user\'s link read', () => {
     expect(cause.details).toBe('itemNotFound: Not found at https://ab.com/keep.');
   });
 
-  it('keeps a contentUrl read\'s text as Graph sent it', async () => {
+  it('replaces the contentUrl in a contentUrl read\'s text', async () => {
     const message = `The Web application at ${CONTENT_URL} could not be found.`;
     const fetch: FileFetch = async () => new Response(JSON.stringify({ error: { code: 'itemNotFound', message } }), { status: 404, headers: { 'content-type': 'application/json' } });
 
     const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
 
-    expect((error as FileDownloadError).details).toBe(`itemNotFound: ${message}`);
+    expect((error as FileDownloadError).details).toBe('itemNotFound: The Web application at redacted could not be found.');
+    expect((error as Error).message).not.toContain('report.pdf');
+  });
+
+  it('replaces the contentUrl in the error thrown when the fallback also fails', async () => {
+    const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), {
+      fetch: async (url) => {
+        const message = url === linkAddress ? 'Access denied' : `The Web application at ${CONTENT_URL} could not be found.`;
+        return new Response(JSON.stringify({ error: { code: 'itemNotFound', message } }), { status: url === linkAddress ? 403 : 404, headers: { 'content-type': 'application/json' } });
+      },
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FileDownloadError);
+    expect((error as FileDownloadError).details).toBe('itemNotFound: The Web application at redacted could not be found.');
+    expect((error as Error).message).not.toContain('report.pdf');
+  });
+
+  it('replaces an address on an IPv6 host', async () => {
+    const cause = await linkReadErrorFor('https://[2001:db8::1]/:b:/g/EaBcDeF', 'Not at https://[2001:db8::1]/:b:/g/EaBcDeF here.');
+
+    expect(cause.details).toBe('itemNotFound: Not at redacted here.');
   });
 });
