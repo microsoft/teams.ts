@@ -813,45 +813,58 @@ async function readGraphResponse(
   const actor = options?.credential?.actor;
   const { attributes } = read;
 
-  if (response.status === 401 || response.status === 403) {
-    // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-    const body = await response.readText();
-    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access error.
-    throwIfCancelled(options?.signal);
-    const details = extractServiceError(body);
-    const errorCode = extractServiceErrorCode(body);
-    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = APP_FILES_DOWNLOAD_ERROR_REASON.refused;
-    read.errorCode = errorCode;
-    const error = new FileAccessError(response.status, actor, details, { errorCode });
-    if (response.status === 401 && answeredByAnotherHost(url, response.finalUrl)) {
-      // Graph redirected the read, and the host it redirected to refused it.
-      error.message = 'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs' +
-        (details ? ` (service said: ${details})` : '');
-      // The stack's first line was written with the old message.
-      Error.captureStackTrace?.(error, readGraphResponse);
-    }
-    throw error;
-  }
-
   if (!response.ok || !response.stream) {
-    // An unexpected status here is often diagnosable only from the service message, so Graph's own text is carried as the 401/403 arm does.
+    // An unexpected status is often diagnosable only from the service message, so Graph's own text is carried.
     const body = await response.readText();
-    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not a download error.
+    // The read returns nothing rather than throwing, an abort included, so a caller that gave up gets its abort here, not an access or download error.
     throwIfCancelled(options?.signal);
-    const reason = downloadReasonOf(response.status, response.retryAfter);
+    const details = serviceTextOf(body, read, sharingUrl);
     const errorCode = extractServiceErrorCode(body);
-    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = downloadReasonAttribute(reason);
     read.errorCode = errorCode;
-    throw new FileDownloadError(reason, response.status, {
-      errorCode,
-      retryAfter: response.retryAfter,
-      details: extractServiceError(body),
-    });
+
+    if (response.status === 401 || response.status === 403) {
+      // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies. Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
+      attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = APP_FILES_DOWNLOAD_ERROR_REASON.refused;
+      const error = new FileAccessError(response.status, actor, details, { errorCode });
+      if (response.status === 401 && answeredByAnotherHost(url, response.finalUrl)) {
+        // Graph redirected the read, and the host it redirected to refused it.
+        error.message = 'cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs' +
+          (details ? ` (service said: ${details})` : '');
+        // The stack's first line was written with the old message.
+        Error.captureStackTrace?.(error, readGraphResponse);
+      }
+      throw error;
+    }
+
+    const reason = downloadReasonOf(response.status, response.retryAfter);
+    attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = downloadReasonAttribute(reason);
+    throw new FileDownloadError(reason, response.status, { errorCode, retryAfter: response.retryAfter, details });
   }
 
   const contentType = response.contentType ?? target.contentType ?? 'application/octet-stream';
   const sourceUrl = read.isSharingLink ? url.replace(encodeSharingUrl(sharingUrl), 'u!redacted') : url;
   return { stream: response.stream, sourceUrl, contentType };
+}
+
+/**
+ * The service's text from an error body.
+ * On a sharing link read, any address on the link's host and any encoded sharing link are replaced by `redacted`.
+ */
+function serviceTextOf(body: string | undefined, read: GraphRead, link: string): string | undefined {
+  const text = extractServiceError(body);
+  if (!text || !read.isSharingLink) {
+    return text;
+  }
+
+  const encoded = text.replace(/u![A-Za-z0-9_-]+/g, 'redacted');
+  const host = URL.canParse(link) ? new URL(link).hostname : '';
+  if (!host) {
+    return encoded;
+  }
+
+  // A slash may arrive JSON-escaped when the body was too long to parse.
+  const address = new RegExp(`https?:\\\\?/\\\\?/${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s"'<>]*`, 'gi');
+  return encoded.replace(address, 'redacted');
 }
 
 /** Whether a response came from a different host than the one requested. An unknown final URL counts as the same host. */

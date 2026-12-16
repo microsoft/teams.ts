@@ -109,7 +109,8 @@ export class FileDownloadError extends Error {
   /** The `Retry-After` header's value, either seconds or an HTTP date, when it was given. */
   readonly retryAfter?: string;
   /**
-   * What the service said, verbatim and truncated, on an agentic user's Graph read.
+   * What the service said, truncated, on an agentic user's Graph read.
+   * On a sharing link read, any address on the link's host and any `u!` encoded link in it are replaced by `redacted`.
    * Also appended to the message.
    * Absent on a download URL read.
    */
@@ -192,7 +193,8 @@ export class FileAccessError extends FileError {
   /** The identity the fetch was attempted as, when one was selected. Absent when the failure preceded credential selection. */
   readonly actor?: FileActor;
   /**
-   * What the storage service itself said, verbatim and truncated, when it said anything.
+   * What the storage service itself said, truncated, when it said anything.
+   * On a sharing link read, any address on the link's host and any `u!` encoded link in it are replaced by `redacted`.
    *
    * A `403` covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with `403`, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.
    */

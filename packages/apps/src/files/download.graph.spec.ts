@@ -1316,3 +1316,93 @@ describe('an agentic user\'s link read that falls back to the contentUrl', () =>
     expect(opened.sourceUrl).toBe(contentUrlAddress);
   });
 });
+
+describe('Graph\'s text on an agentic user\'s link read', () => {
+  const LINK_WITH_QUERY = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12';
+  const LINK_PATH = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF';
+  const linkAddress = `${GRAPH}/${encodeSharingUrl(LINK_WITH_QUERY)}/driveItem/content`;
+
+  /** Graph answers the link read with `status` and the message, and the contentUrl read with `fallback`. */
+  function graphSays(status: number, message: string, fallback = 200): FileFetch {
+    return async (url) => {
+      if (url !== linkAddress) {
+        return fallback === 200
+          ? new Response('bytes', { status: 200 })
+          : new Response(JSON.stringify({ error: { code: 'accessDenied', message: 'Access denied' } }), { status: fallback, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: { code: 'itemNotFound', message } }), { status, headers: { 'content-type': 'application/json' } });
+    };
+  }
+
+  it.each([
+    ['the link', `The Web application at ${LINK_WITH_QUERY} could not be found.`],
+    ['the link without its query', `The Web application at ${LINK_PATH} could not be found.`],
+    ['the link with its host in upper case', `The Web application at ${LINK_PATH.replace('contoso-my.sharepoint.com', 'CONTOSO-MY.SHAREPOINT.COM')} could not be found.`],
+    ['the link with a port and a trailing slash', `The Web application at ${LINK_PATH.replace('.com/', '.com:443/')}/ could not be found.`],
+    ['the link with escaped slashes', `The Web application at ${LINK_PATH.replace(/\//g, '\\/')} could not be found.`],
+    ['the encoded link', `The share ${encodeSharingUrl(LINK_WITH_QUERY)} could not be found.`],
+    ['the link cut off where the text was truncated', `${'x'.repeat(1940)} The Web application at ${LINK_WITH_QUERY} could not be found.`],
+  ])('replaces %s in the details and the message', async (_, message) => {
+    const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), {
+      fetch: graphSays(404, message, 404),
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    const cause = (error as Error).cause as FileDownloadError;
+    expect(cause).toBeInstanceOf(FileDownloadError);
+    for (const text of [cause.details ?? '', cause.message, (error as Error).message]) {
+      expect(text).not.toMatch(/EaBcDeF|xYz12|personal/i);
+      expect(text).not.toContain(encodeSharingUrl(LINK_WITH_QUERY));
+    }
+    expect(cause.details).toContain('redacted');
+  });
+
+  it('replaces the link in a 403\'s details too', async () => {
+    const error = await openFileStream(target({ downloadUrl: LINK_WITH_QUERY, contentUrl: CONTENT_URL }), {
+      fetch: graphSays(403, `The Web application at ${LINK_WITH_QUERY} could not be found.`, 403),
+      credential: agenticCredential,
+    }).catch((err: unknown) => err);
+
+    const cause = (error as Error).cause as FileAccessError;
+    expect(cause).toBeInstanceOf(FileAccessError);
+    expect(cause.details).toBe('itemNotFound: The Web application at redacted could not be found.');
+  });
+
+  /** The link read's error when Graph answers a read of `link` with a 404 and the message, and the contentUrl read with a 403. */
+  async function linkReadErrorFor(link: string, message: string): Promise<FileDownloadError> {
+    const fetch: FileFetch = async (url) => url.includes(encodeSharingUrl(link))
+      ? new Response(JSON.stringify({ error: { code: 'itemNotFound', message } }), { status: 404, headers: { 'content-type': 'application/json' } })
+      : new Response(JSON.stringify({ error: { code: 'accessDenied', message: 'Access denied' } }), { status: 403, headers: { 'content-type': 'application/json' } });
+    const error = await openFileStream(target({ downloadUrl: link, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+    return (error as Error).cause as FileDownloadError;
+  }
+
+  it('replaces every copy of the link and of its encoded form', async () => {
+    const encoded = encodeSharingUrl(LINK_WITH_QUERY);
+    const cause = await linkReadErrorFor(LINK_WITH_QUERY, `${LINK_WITH_QUERY} and ${LINK_PATH} then ${encoded} and ${encoded} end`);
+
+    expect(cause.details).toBe('itemNotFound: redacted and redacted then redacted and redacted end');
+  });
+
+  it('matches a host with regex characters as written, keeping a host it would otherwise match', async () => {
+    const cause = await linkReadErrorFor('https://a(b).com/:b:/g/EaBcDeF', 'Not at https://a(b).com/:b:/g/EaBcDeF, see https://ab.com/keep.');
+
+    expect(cause.details).toBe('itemNotFound: Not at redacted see https://ab.com/keep.');
+  });
+
+  it('keeps the typed error and the text when the link has no host', async () => {
+    const cause = await linkReadErrorFor('https://', 'Not found at https://ab.com/keep.');
+
+    expect(cause).toBeInstanceOf(FileDownloadError);
+    expect(cause.details).toBe('itemNotFound: Not found at https://ab.com/keep.');
+  });
+
+  it('keeps a contentUrl read\'s text as Graph sent it', async () => {
+    const message = `The Web application at ${CONTENT_URL} could not be found.`;
+    const fetch: FileFetch = async () => new Response(JSON.stringify({ error: { code: 'itemNotFound', message } }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+    const error = await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect((error as FileDownloadError).details).toBe(`itemNotFound: ${message}`);
+  });
+});
