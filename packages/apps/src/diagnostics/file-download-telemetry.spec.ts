@@ -5,6 +5,7 @@ import { generateKeyPairSync, type KeyObject, sign } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import { type AuthenticationResult, type Configuration, ConfidentialClientApplication, ManagedIdentityApplication } from '@azure/msal-node';
 import { type Attributes, context, metrics, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -13,7 +14,7 @@ import { MeterProvider, MetricReader } from '@opentelemetry/sdk-metrics';
 import { BasicTracerProvider, InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import forge from 'node-forge';
 
-import type { ILogger } from '@microsoft/teams.common';
+import type { Client as HttpClient, ILogger } from '@microsoft/teams.common';
 
 import type { FileFetch, FileFetchTarget, openFileStream, OpenFileStreamOptions, SharePointCredential } from '../files/download';
 import type { TokenManagerOptions } from '../token-manager';
@@ -874,6 +875,47 @@ describe('file download and getAppToken telemetry', () => {
           return new Response(status === 200 ? 'file bytes' : (body ?? null), { status, headers: status === 200 ? {} : JSON_TYPE });
         };
       }
+
+      /** A fetch that starts and ends a span for each request, as HTTP instrumentation does. */
+      function tracingFetch(link = 200) {
+        const inner = routedFetch({ status: link, body: link === 200 ? undefined : jsonError('itemNotFound') }, { status: 200 });
+        return async (url: string) => {
+          trace.getTracer('http-instrumentation').startSpan('GET').end();
+          return inner(url);
+        };
+      }
+
+      it.each([
+        ['a link read', { downloadUrl: LINK }, 200, 'link'],
+        ['a contentUrl read', { downloadUrl: undefined }, 200, 'content_url'],
+        ['a card whose downloadUrl has tempauth', { downloadUrl: PRE_AUTHORIZED_URL }, 200, 'content_url'],
+        ['a fallback', { downloadUrl: LINK }, 404, 'fallback'],
+      ])('records no span for the Graph requests of %s, and keeps the download span', async (_, card, link, route) => {
+        await download({ ...card, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: tracingFetch(link), credential: agentic, log: log.logger });
+
+        const spans = await finishedSpans();
+        expect(spans.map((span) => span.name)).toEqual([DOWNLOAD_SPAN]);
+        expect(spans[0].attributes['files.download.route']).toBe(route);
+      });
+
+      it('records no span for the Graph request through the HTTP client', async () => {
+        const httpClient = {
+          get: async () => {
+            trace.getTracer('http-instrumentation').startSpan('GET').end();
+            return { status: 200, statusText: 'OK', data: Readable.from([Buffer.from('file bytes')]), headers: {} };
+          },
+        } as unknown as HttpClient;
+
+        await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { httpClient, credential: agentic });
+
+        expect((await finishedSpans()).map((span) => span.name)).toEqual([DOWNLOAD_SPAN]);
+      });
+
+      it('records a span for a bot\'s request', async () => {
+        await download({ downloadUrl: PRE_AUTHORIZED_URL }, { fetch: tracingFetch(), sharePointCredential: sharePointCredential(tokenReturning(TOKENS.certificate), { kind: 'none' }) });
+
+        expect((await finishedSpans()).map((span) => span.name).sort()).toEqual(['GET', DOWNLOAD_SPAN].sort());
+      });
 
       it('records the link route on a link read', async () => {
         await download({ downloadUrl: LINK, tenantId: undefined, contentUrl: CONTENT_URL }, { fetch: routedFetch({ status: 200 }, { status: 200 }), credential: agentic });

@@ -1,6 +1,6 @@
 import { Readable } from 'stream';
 
-import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
+import { context, createContextKey, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import type { Attributes, Span } from '@opentelemetry/api';
 import { CanceledError } from 'axios';
 
@@ -56,6 +56,9 @@ import { AttachmentStyle } from './types';
  * Graph ignores either value where it does not apply.
  */
 const AGENTIC_USER_GRAPH_PREFER = 'redeemSharingLink, useGraphUrl';
+
+/** OpenTelemetry's key for suppressing tracing, the one `@opentelemetry/core`'s `suppressTracing` sets. */
+const SUPPRESS_TRACING_KEY = createContextKey('OpenTelemetry SDK Context Key SUPPRESS_TRACING');
 
 /** How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter. */
 const ERROR_BODY_LIMIT = 2048;
@@ -541,9 +544,8 @@ function trimAsciiWhitespace(value: string): string {
 }
 
 /**
- * The sharing link an agentic user's file is read by, or `undefined` when the card has none.
- * The card's `downloadUrl` is a sharing link when, after trimming, it starts with `https://` in any letter case.
- * A card that names a tenant is a bot's file card, whose `downloadUrl` is not a sharing link.
+ * The sharing link an agentic user's file is read by: the card's trimmed `downloadUrl`, when it starts with `https://` in any letter case.
+ * A bot's file card has none: one that names a tenant, or whose `downloadUrl` has a `tempauth` parameter. Its file is read by `contentUrl`.
  */
 function sharingLinkOf(target: FileFetchTarget): string | undefined {
   if (target.tenantId && trimAsciiWhitespace(target.tenantId)) {
@@ -551,7 +553,7 @@ function sharingLinkOf(target: FileFetchTarget): string | undefined {
   }
 
   const link = target.downloadUrl ? trimAsciiWhitespace(target.downloadUrl) : '';
-  return /^https:\/\//i.test(link) ? link : undefined;
+  return /^https:\/\//i.test(link) && !isPreAuthorizedUrl(link) ? link : undefined;
 }
 
 async function openPersonalFileStream(
@@ -784,7 +786,9 @@ async function openGraphFileStream(
   const { attributes } = read;
   let response: TransportResponse;
   try {
-    response = await requestFile(url, options, token, { Prefer: AGENTIC_USER_GRAPH_PREFER });
+    // Tracing is suppressed for the request and its redirects, so HTTP instrumentation records no span holding the request's address.
+    response = await context.with(context.active().setValue(SUPPRESS_TRACING_KEY, true), () =>
+      requestFile(url, options, token, { Prefer: AGENTIC_USER_GRAPH_PREFER }));
   } catch (err) {
     attributes[APP_ATTRIBUTE_NAMES.filesDownloadErrorReason] = options?.signal?.aborted
       ? APP_FILES_DOWNLOAD_ERROR_REASON.cancelled

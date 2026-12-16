@@ -856,6 +856,24 @@ describe('an agentic user\'s file read by its sharing link', () => {
     expect(calls.map((call) => call.url)).toEqual([expected]);
   });
 
+  it.each([
+    ['a tempauth parameter', 'https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=1&tempauth=v1.abc', contentUrlAddress],
+    ['an upper-case TEMPAUTH parameter', 'https://contoso.sharepoint.com/_layouts/15/download.aspx?TempAuth=v1.abc', contentUrlAddress],
+    ['tempauth only in its path', 'https://contoso.sharepoint.com/tempauth/download.aspx?UniqueId=1', `${GRAPH}/${encodeSharingUrl('https://contoso.sharepoint.com/tempauth/download.aspx?UniqueId=1')}/driveItem/content`],
+    ['a bare tempauth key', 'https://contoso.sharepoint.com/_layouts/15/download.aspx?tempauth', contentUrlAddress],
+    ['tempauth only in its fragment', 'https://contoso.sharepoint.com/download.aspx?x=1#tempauth=v1', `${GRAPH}/${encodeSharingUrl('https://contoso.sharepoint.com/download.aspx?x=1#tempauth=v1')}/driveItem/content`],
+    ['tempauth only as a value', 'https://contoso.sharepoint.com/download.aspx?x=tempauth', `${GRAPH}/${encodeSharingUrl('https://contoso.sharepoint.com/download.aspx?x=tempauth')}/driveItem/content`],
+  ])('reads the right address for a card whose downloadUrl has %s', async (_, downloadUrl, expected) => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const warnings: string[] = [];
+    const log = { warn: (message: string) => warnings.push(message), debug: () => undefined } as unknown as ILogger;
+
+    await openFileStream(target({ downloadUrl, contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential, log });
+
+    expect(calls.map((call) => call.url)).toEqual([expected]);
+    expect(warnings).toEqual([]);
+  });
+
   it.each(['personal', 'groupChat', 'channel'] as ConversationType[])('reads a %s bot card that names a tenant by its contentUrl, through the HTTP client too', async (scope) => {
     const urls: string[] = [];
     const client = {
