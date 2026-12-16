@@ -707,8 +707,9 @@ describeIfConfigured('Files on an agentic user\'s turn', () => {
 
     expect(result.error).toBeUndefined();
     expect(result.listed).toBe(1);
-    expect(result.downloaded!.sourceUrl).toContain('/v1.0/shares/u!');
-    expect(result.downloaded!.sourceUrl).toMatch(/\/driveItem\/content$/);
+    // The link read and the contentUrl read, so the file came from the fallback rather than the link.
+    expect(result.sent).toBe(2);
+    expect(result.downloaded!.sourceUrl).toBe(`${graphRoot}/v1.0/shares/${sharingToken(setup.contentUrl!)}/driveItem/content`);
 
     const bytes = Buffer.from(result.downloaded!.bytes);
     if (setup.seededBytes) {

@@ -213,7 +213,7 @@ export function recordTeamsBotAppTokenClientSecretSharePoint(): void {
 
 /**
  * @internal
- * Records a request the file helpers sent to a personal file's download URL, or a download stopped because there was no SharePoint token for a URL that isn't pre-authorized. A request that failed carries its error reason.
+ * Records a request the file helpers sent to a personal file's download URL or, on an agentic user's turn, to Graph, or a download stopped because there was no SharePoint token for a URL that isn't pre-authorized. A request that failed carries its error reason.
  */
 export function recordTeamsBotFilesDownloadRequest(attributes: MetricAttributes): void {
   filesDownloadRequestsCounter ??= getTeamsBotApplicationMeter().createCounter(APP_METRIC_NAMES.filesDownloadRequests, {

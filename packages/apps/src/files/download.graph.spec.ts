@@ -1,9 +1,11 @@
 import { createServer as createHttpServer, type Server } from 'http';
+import https, { createServer as createHttpsServer } from 'https';
 import { createServer, type AddressInfo } from 'net';
 import { Readable } from 'stream';
 import { inspect } from 'util';
 
 import { isCancel } from 'axios';
+import forge from 'node-forge';
 
 import { ConversationType } from '@microsoft/teams.api';
 import { Client as HttpClient, type ILogger } from '@microsoft/teams.common';
@@ -675,6 +677,31 @@ describe('a Graph error body', () => {
   });
 });
 
+/** An HTTPS server on 127.0.0.1 with a self-signed certificate that the default agent trusts until it closes. */
+async function trustedHttpsServer(handler: Parameters<typeof createHttpsServer>[1]): Promise<{ root: string; close: () => void }> {
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.validity.notBefore = new Date(Date.now() - 60_000);
+  cert.validity.notAfter = new Date(Date.now() + 3_600_000);
+  cert.setSubject([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setIssuer([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setExtensions([{ name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] }]);
+  cert.sign(keys.privateKey, forge.md.sha256.create());
+  const certPem = forge.pki.certificateToPem(cert);
+  const server = createHttpsServer({ key: forge.pki.privateKeyToPem(keys.privateKey), cert: certPem }, handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const trusted = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = certPem;
+  return {
+    root: `https://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => {
+      https.globalAgent.options.ca = trusted;
+      server.close();
+    },
+  };
+}
+
 describe('an agentic user Graph read that fails in the HTTP client', () => {
   async function listening(server: Server | ReturnType<typeof createServer>): Promise<string> {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -946,6 +973,60 @@ describe('an agentic user\'s file read by its sharing link', () => {
       }).catch((err: unknown) => err);
 
       expect((error as Error).message).toContain('the redirect to SharePoint was refused');
+    });
+
+    it('reads the final URL from a real redirect through the HTTP client', async () => {
+      const storage = await trustedHttpsServer((_req, res) => {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'unauthorized', message: 'Unsupported app only token.' } }));
+      });
+      const graph = createHttpServer((_req, res) => {
+        res.writeHead(302, { location: `${storage.root}/personal/a/download.aspx` });
+        res.end();
+      });
+      await new Promise<void>((resolve) => graph.listen(0, '127.0.0.1', resolve));
+
+      try {
+        const error = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+          httpClient: new HttpClient(),
+          credential: { ...agenticCredential, baseUrlRoot: `http://127.0.0.1:${(graph.address() as AddressInfo).port}` },
+        }).catch((err: unknown) => err);
+
+        expect(error).toBeInstanceOf(FileAccessError);
+        expect((error as Error).message).toContain('the redirect to SharePoint was refused');
+      } finally {
+        graph.close();
+        storage.close();
+      }
+    });
+
+    it('keeps the token and the Prefer header when Graph redirects to another Graph address', async () => {
+      const seen: Array<{ url?: string; authorization?: string; prefer?: string }> = [];
+      const graph = await trustedHttpsServer((req, res) => {
+        seen.push({ url: req.url, authorization: req.headers.authorization, prefer: String(req.headers.prefer) });
+        if (req.url?.startsWith('/v1.0/shares/')) {
+          res.writeHead(302, { location: '/v1.0/drives/b!1/items/01/content' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/pdf' });
+        res.end('bytes');
+      });
+
+      try {
+        const opened = await openFileStream(target({ downloadUrl: LINK, contentUrl: CONTENT_URL }), {
+          httpClient: new HttpClient(),
+          credential: { ...agenticCredential, baseUrlRoot: graph.root },
+        });
+
+        expect(Buffer.from(await collectStream(opened.stream)).toString()).toBe('bytes');
+        expect(seen).toEqual([
+          { url: `/v1.0/shares/${encodeSharingUrl(LINK)}/driveItem/content`, authorization: 'Bearer agent-token', prefer: 'redeemSharingLink, useGraphUrl' },
+          { url: '/v1.0/drives/b!1/items/01/content', authorization: 'Bearer agent-token', prefer: 'redeemSharingLink, useGraphUrl' },
+        ]);
+      } finally {
+        graph.close();
+      }
     });
 
     it('says the redirect was refused on a contentUrl read too', async () => {
@@ -1423,6 +1504,16 @@ describe('Graph\'s text on an agentic user\'s link read', () => {
 
     expect((error as FileDownloadError).details).toBe('itemNotFound: The Web application at redacted could not be found.');
     expect((error as Error).message).not.toContain('report.pdf');
+  });
+
+  it('replaces a contentUrl whose file name has an apostrophe whole, as Graph echoes it', async () => {
+    const contentUrl = 'https://contoso.sharepoint.com/personal/a/Documents/Bob\'s Q4 plan.docx';
+    const message = 'The Web application at https://contoso.sharepoint.com/personal/a/Documents/Bob\'s%20Q4%20plan.docx could not be found.';
+    const fetch: FileFetch = async () => new Response(JSON.stringify({ error: { code: 'accessDenied', message } }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+    const error = await openFileStream(target({ contentUrl }), { fetch, credential: agenticCredential }).catch((err: unknown) => err);
+
+    expect((error as FileDownloadError).details).toBe('accessDenied: The Web application at redacted could not be found.');
   });
 
   it('replaces the contentUrl in the error thrown when the fallback also fails', async () => {

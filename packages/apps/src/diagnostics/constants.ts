@@ -217,7 +217,7 @@ export const APP_FILES_DOWNLOAD_NO_TOKEN_REASON = {
 
 /**
  * @internal
- * Why a sent file download request failed. `cancelled` and `network` are a download URL request that got no response: `cancelled` when the caller aborted it, `network` otherwise.
+ * Why a sent file download request failed. `cancelled` and `network` are a download URL or Graph request that got no response: `cancelled` when the caller aborted it, `network` otherwise.
  */
 export const APP_FILES_DOWNLOAD_ERROR_REASON = {
   expired: 'expired',

@@ -866,7 +866,7 @@ function serviceTextOf(body: string | undefined, readUrl: string): string | unde
   }
 
   // A slash may arrive JSON-escaped when the body was too long to parse.
-  const address = new RegExp(`https?:\\\\?/\\\\?/${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s"'<>]*`, 'gi');
+  const address = new RegExp(`https?:\\\\?/\\\\?/${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\s"<>]*`, 'gi');
   return encoded.replace(address, 'redacted');
 }
 

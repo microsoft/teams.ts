@@ -3,6 +3,9 @@
 // .NET use the same ones. The span and metric names follow this SDK's `microsoft.teams.` prefix.
 import { generateKeyPairSync, type KeyObject, sign } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http, { createServer as createHttpServer } from 'node:http';
+import https from 'node:https';
+import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -14,7 +17,7 @@ import { MeterProvider, MetricReader } from '@opentelemetry/sdk-metrics';
 import { BasicTracerProvider, InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import forge from 'node-forge';
 
-import type { Client as HttpClient, ILogger } from '@microsoft/teams.common';
+import { Client as HttpClient, type ILogger } from '@microsoft/teams.common';
 
 import type { FileFetch, FileFetchTarget, openFileStream, OpenFileStreamOptions, SharePointCredential } from '../files/download';
 import type { TokenManagerOptions } from '../token-manager';
@@ -896,6 +899,39 @@ describe('file download and getAppToken telemetry', () => {
         const spans = await finishedSpans();
         expect(spans.map((span) => span.name)).toEqual([DOWNLOAD_SPAN]);
         expect(spans[0].attributes['files.download.route']).toBe(route);
+      });
+
+      it('records no span for the redirect hop the Graph read follows', async () => {
+        const hop = createNetServer((socket) => socket.destroy());
+        await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+        const graph = createHttpServer((_req, res) => {
+          res.writeHead(302, { location: `https://127.0.0.1:${(hop.address() as AddressInfo).port}/sites/a/download.aspx?tempauth=HOPSECRET` });
+          res.end();
+        });
+        await new Promise<void>((resolve) => graph.listen(0, '127.0.0.1', resolve));
+        const requested: string[] = [];
+        const spies = [http, https].map((module) => {
+          const request = module.request;
+          return jest.spyOn(module, 'request').mockImplementation(((...args: Parameters<typeof request>) => {
+            requested.push(module === http ? 'http' : 'https');
+            trace.getTracer('http-instrumentation').startSpan('GET').end();
+            return request.apply(module, args);
+          }) as typeof request);
+        });
+
+        try {
+          await download(
+            { downloadUrl: undefined, tenantId: undefined, contentUrl: CONTENT_URL },
+            { httpClient: new HttpClient(), credential: { ...agentic, baseUrlRoot: `http://127.0.0.1:${(graph.address() as AddressInfo).port}` } }
+          );
+
+          expect(requested).toEqual(['http', 'https']);
+          expect((await finishedSpans()).map((span) => span.name)).toEqual([DOWNLOAD_SPAN]);
+        } finally {
+          spies.forEach((spy) => spy.mockRestore());
+          graph.close();
+          hop.close();
+        }
       });
 
       it('records no span for the Graph request through the HTTP client', async () => {

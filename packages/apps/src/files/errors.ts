@@ -88,8 +88,8 @@ export type FileDownloadErrorOptions = {
   /** The `Retry-After` header's value, either seconds or an HTTP date. */
   retryAfter?: string;
   /**
-   * What the service said, verbatim and truncated.
-   * Given only for an agentic user's Graph read.
+   * What the service said, truncated.
+   * Given only for an agentic user's Graph read, with any address on the read URL's host and any `u!` encoded link replaced by `redacted`.
    */
   details?: string;
 };
