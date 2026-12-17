@@ -38,7 +38,10 @@ export interface IDownloadedFile {
    * For an uploaded file, the name comes from the sender and can contain path separators, so reduce it to its last segment (for example with `path.win32.basename`) before using it in a local path.
    */
   filename: string;
-  /** The URL the bytes were actually fetched from. */
+  /**
+   * The URL the bytes were fetched from.
+   * On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced by `u!redacted`.
+   */
   sourceUrl: string;
 
   /** Decode bytes as UTF-8 (or a provided encoding). No content-type check.
@@ -134,7 +137,7 @@ export interface IIncomingFile {
  * "Files" is a filter over the raw `ctx.activity.attachments` array.
  *
  * - Uploaded files arrive with `contentType` set to `file.download.info` and file metadata rather than the attachment's bytes themselves.
- * The metadata names where the bytes live: a `downloadUrl`, a `contentUrl` resolvable by Graph, or both. On an agentic user's turn a file is read through Graph via its `contentUrl`. On any other turn it is read from its `downloadUrl`, and a file without one is not listed.
+ * The metadata names where the bytes live: a `downloadUrl`, a `contentUrl` resolvable by Graph, or both. On an agentic user's turn a file is read through Graph, by the sharing link in its `downloadUrl` when there is one and otherwise by its `contentUrl`. Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the access the link grants (which can include edit), until the file's owner removes it. On any other turn it is read from its `downloadUrl`, and a file without one is not listed.
  * What matters is how the content arrived, not its MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.
  *
  * - Images pasted inline into the message are included, with {@link IIncomingFile.attachmentStyle} set to `inlineImage`.

@@ -49,10 +49,10 @@ const SP_TOKEN = `e30.${Buffer.from(JSON.stringify({ aud: '00000003-0000-0ff1-ce
 
 /** Records every request the dispatcher makes, so the number of requests and the header each one carried are observable. */
 function recordingFetch(status = 200) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; prefer?: string }> = [];
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], prefer: init?.headers?.['Prefer'] });
     return new Response(status === 200 ? 'bytes' : null, { status });
   };
 
@@ -167,6 +167,7 @@ describe('personal download URL with a SharePoint credential', () => {
 
     expect(token).toHaveBeenCalledWith(SCOPE, 'file-tenant');
     expect(calls).toEqual([{ url: DOWNLOAD_URL, authorization: `Bearer ${SP_TOKEN}` }]);
+    expect(calls[0].prefer).toBeUndefined();
     expect(debug).toContain(`sending an app-only SharePoint token for '${SCOPE}'`);
   });
 
@@ -1019,7 +1020,30 @@ describe('personal download URL with a SharePoint credential', () => {
         expect((error as { request?: unknown }).request).toBeDefined();
         expect(inspect(error, { depth: null })).not.toContain(SP_TOKEN);
         expect(JSON.stringify(error)).not.toContain(SP_TOKEN);
+        expect(inspect(error, { depth: null })).not.toContain('download.aspx');
+        expect(JSON.stringify(error)).not.toContain('download.aspx');
+        expect(JSON.stringify((error as { toJSON: () => unknown }).toJSON())).not.toContain('download.aspx');
+        expect((error as { config?: { url?: string } }).config?.url).toContain('download.aspx');
         expect(recordTeamsBotFilesDownloadRequest).toHaveBeenCalledTimes(1);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('keeps a pre-authorized URL sent without a token out of the HTTP client\'s own error when the request gets no response', async () => {
+      const server = createServer((socket) => socket.destroy());
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+
+      try {
+        const error = await openFileStream(target('file-tenant', `https://127.0.0.1:${port}/personal/a/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth`), {
+          httpClient: new HttpClient(),
+        }).catch((err: unknown) => err);
+
+        expect(error).toMatchObject({ isAxiosError: true, code: 'ECONNRESET' });
+        expect(inspect(error, { depth: null })).not.toContain('not-a-real-tempauth');
+        expect(JSON.stringify(error)).not.toContain('not-a-real-tempauth');
+        expect(JSON.stringify((error as { toJSON: () => unknown }).toJSON())).not.toContain('not-a-real-tempauth');
       } finally {
         server.close();
       }
@@ -1057,6 +1081,8 @@ describe('personal download URL with a SharePoint credential', () => {
         expect(isCancel(error)).toBe(true);
         expect(inspect(error, { depth: null })).not.toContain(SP_TOKEN);
         expect(JSON.stringify(error)).not.toContain(SP_TOKEN);
+        expect(inspect(error, { depth: null })).not.toContain('download.aspx');
+        expect(JSON.stringify(error)).not.toContain('download.aspx');
       } finally {
         server.closeAllConnections();
         server.close();

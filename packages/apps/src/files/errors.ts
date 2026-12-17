@@ -3,7 +3,7 @@ import { ConversationType } from '@microsoft/teams.api';
 /**
  * Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
  *
- * Lets a caller catch those with one `instanceof` check, so a new one can be added without callers changing. A transport or service failure, such as a Graph 5xx, is not one of these. A network failure surfaces as the HTTP client's own error. A personal file's download URL request that got another status that isn't a success throws {@link FileDownloadError}, which extends `Error` rather than this class. A read through Graph or an inline image's response with another status surfaces as a plain `Error`.
+ * Lets a caller catch those with one `instanceof` check, so a new one can be added without callers changing. A transport or service failure, such as a Graph 5xx, is not one of these. A network failure surfaces as the HTTP client's own error. A personal file's download URL request, or an agentic user's Graph read, that got another status that isn't a success throws {@link FileDownloadError}, which extends `Error` rather than this class. An inline image's response with another status surfaces as a plain `Error`.
  */
 export class FileError extends Error {
   constructor(message: string) {
@@ -87,10 +87,15 @@ export type FileDownloadErrorOptions = {
   errorCode?: string;
   /** The `Retry-After` header's value, either seconds or an HTTP date. */
   retryAfter?: string;
+  /**
+   * What the service said, truncated.
+   * Given only for an agentic user's Graph read, with any address on the read URL's host or on the host that answered, and any `u!` encoded link, replaced by `redacted`.
+   */
+  details?: string;
 };
 
 /**
- * Raised when a personal file's download URL request was sent and got a status that isn't a success, other than a `401` or `403`. A `401` or `403` throws {@link FileUrlExpiredError} for an expired download URL, or {@link FileAccessError}.
+ * Raised when a personal file's download URL request, or an agentic user's Graph read, was sent and got a status that isn't a success, other than a `401` or `403`. A `401` or `403` throws {@link FileUrlExpiredError} for an expired download URL, or {@link FileAccessError}.
  *
  * A transport or service failure, so it extends `Error`, not {@link FileError}. Network failures aren't wrapped. They surface as the HTTP client's own error.
  */
@@ -103,14 +108,23 @@ export class FileDownloadError extends Error {
   readonly errorCode?: string;
   /** The `Retry-After` header's value, either seconds or an HTTP date, when it was given. */
   readonly retryAfter?: string;
+  /**
+   * What the service said, truncated, on an agentic user's Graph read.
+   * Any address on the read URL's host or on the host that answered, and any `u!` encoded link in it, are replaced by `redacted`.
+   * Also appended to the message.
+   * Absent on a download URL read.
+   */
+  readonly details?: string;
 
   constructor(reason: FileDownloadReason, status: number, options: FileDownloadErrorOptions = {}) {
-    super(downloadMessage(reason, status, options));
+    const base = downloadMessage(reason, status, options);
+    super(options.details ? `${base} (service said: ${options.details})` : base);
     this.name = 'FileDownloadError';
     this.reason = reason;
     this.status = status;
     this.errorCode = options.errorCode;
     this.retryAfter = options.retryAfter;
+    this.details = options.details;
   }
 }
 
@@ -179,7 +193,8 @@ export class FileAccessError extends FileError {
   /** The identity the fetch was attempted as, when one was selected. Absent when the failure preceded credential selection. */
   readonly actor?: FileActor;
   /**
-   * What the storage service itself said, verbatim and truncated, when it said anything.
+   * What the storage service itself said, truncated, when it said anything.
+   * On an agentic user's Graph read, any address on the read URL's host or on the host that answered, and any `u!` encoded link in it, are replaced by `redacted`.
    *
    * A `403` covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with `403`, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.
    */
@@ -339,7 +354,8 @@ function sharePointTokenMessage(reason: FileSharePointTokenReason): string {
 /**
  * Says what a failed download request means. Exhaustive for the same reason as {@link describeActor}.
  *
- * Never the URL or the response body: telemetry records this message on the download span.
+ * Never the URL or the response body: telemetry records a download URL read's message on the download span.
+ * An agentic user's Graph read appends the service's text from `details` in the constructor.
  */
 function downloadMessage(reason: FileDownloadReason, status: number, options: FileDownloadErrorOptions): string {
   const { errorCode, retryAfter } = options;

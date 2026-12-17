@@ -11,6 +11,7 @@ import { Client as HttpClient, ConsoleLogger } from '@microsoft/teams.common';
 import { GraphCredential } from './download';
 import { FileSharePointTokenError } from './errors';
 import { FilesAccessor } from './files-accessor';
+import { encodeSharingUrl } from './graph-share';
 
 /**
  * An attachment with a browsable `contentUrl` and no `downloadUrl` anywhere in `content`.
@@ -147,6 +148,10 @@ function recordingClient() {
   return { client, urls };
 }
 
+/** A sharing link on another host than the attachment's `contentUrl`. */
+const LINK = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12';
+const CONTENT_URL = 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf';
+
 /** An attachment carrying both a `downloadUrl` and a `contentUrl`. */
 function attachmentWithDownloadUrl(over: Partial<Attachment> = {}): Attachment {
   return contentUrlOnlyAttachment({
@@ -156,20 +161,39 @@ function attachmentWithDownloadUrl(over: Partial<Attachment> = {}): Attachment {
 }
 
 describe('FilesAccessor on an agentic user\'s turn', () => {
-  // An agentic user's turn reads through Graph via the file's `contentUrl`, so `list()` follows the Graph route.
+  // An agentic user's turn reads through Graph, so `list()` follows the Graph route.
   const log = new ConsoleLogger('FilesAccessor.agentic.spec');
 
   it.each(['personal', 'groupChat', 'channel'])('lists it in %s, and download() reads it through Graph', async (scope) => {
     const { client, urls } = recordingClient();
-    const accessor = new FilesAccessor(activityWith([attachmentWithDownloadUrl()], scope), log, client, agenticCredential);
+    const withLink = attachmentWithDownloadUrl({ content: { downloadUrl: LINK, uniqueId: 'odsp-unique-id', fileType: 'pdf' } } as Partial<Attachment>);
+    const accessor = new FilesAccessor(activityWith([withLink], scope), log, client, agenticCredential);
 
     const files = await accessor.list();
     expect(files).toHaveLength(1);
 
     await files[0].download();
-    expect(urls).toHaveLength(1);
-    expect(urls[0]).toContain('/shares/');
-    expect(urls).not.toContain(DOWNLOAD_URL);
+    expect(urls).toEqual([`https://graph.microsoft.com/v1.0/shares/${encodeSharingUrl(LINK)}/driveItem/content`]);
+  });
+
+  it.each([
+    ['an empty value', '', CONTENT_URL],
+    ['whitespace', '   ', CONTENT_URL],
+    ['tabs and newlines', '\t\n', CONTENT_URL],
+    ['http', 'http://contoso-my.sharepoint.com/:b:/g/x', CONTENT_URL],
+    ['a relative URL', '/relative', CONTENT_URL],
+    ['a link padded with spaces', `  ${LINK}  `, LINK],
+    ['an uppercase scheme', LINK.replace('https', 'HTTPS'), LINK.replace('https', 'HTTPS')],
+    ['a bare scheme', 'https://', 'https://'],
+    ['a link padded with a non-breaking space', `\u00a0${LINK}`, CONTENT_URL],
+  ])('reads the right address when downloadUrl is %s', async (_, downloadUrl, expectedSharingUrl) => {
+    const { client, urls } = recordingClient();
+    const attachment = contentUrlOnlyAttachment({ content: { downloadUrl, uniqueId: 'odsp-unique-id', fileType: 'pdf' } } as Partial<Attachment>);
+    const [file] = await new FilesAccessor(activityWith([attachment]), log, client, agenticCredential).list();
+
+    await file.download();
+
+    expect(urls).toEqual([`https://graph.microsoft.com/v1.0/shares/${encodeSharingUrl(expectedSharingUrl)}/driveItem/content`]);
   });
 
   it.each(['personal', 'groupChat', 'channel'])('lists a file with only a contentUrl in %s', async (scope) => {

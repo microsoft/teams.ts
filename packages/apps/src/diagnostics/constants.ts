@@ -68,6 +68,17 @@ export const APP_ATTRIBUTE_NAMES = {
   filesDownloadStopped: 'files.download.stopped',
   filesDownloadErrorReason: 'files.download.error_reason',
   filesDownloadErrorCode: 'files.download.error_code',
+  /**
+   * On an agentic user's turn: on the span, which read produced the result; on the counter, which read the request was.
+   * One of `link`, `content_url`, or `fallback` after a failed link read.
+   * Not set on other reads.
+   */
+  filesDownloadRoute: 'files.download.route',
+  /**
+   * The link read's status, when a failed link read fell back to the file's contentUrl.
+   * On the span only.
+   */
+  filesDownloadLinkStatus: 'files.download.link_status',
   httpResponseStatusCode: 'http.response.status_code',
 } as const;
 
@@ -206,7 +217,7 @@ export const APP_FILES_DOWNLOAD_NO_TOKEN_REASON = {
 
 /**
  * @internal
- * Why a sent file download request failed. `cancelled` and `network` are a download URL request that got no response: `cancelled` when the caller aborted it, `network` otherwise.
+ * Why a sent file download request failed. `cancelled` and `network` are a download URL or Graph request that got no response: `cancelled` when the caller aborted it, `network` otherwise.
  */
 export const APP_FILES_DOWNLOAD_ERROR_REASON = {
   expired: 'expired',
@@ -217,6 +228,19 @@ export const APP_FILES_DOWNLOAD_ERROR_REASON = {
   cancelled: 'cancelled',
   network: 'network',
 } as const;
+
+/**
+ * @internal
+ * Which read produced an agentic user's file: its sharing link, its contentUrl, or its contentUrl after a failed link read.
+ */
+export const APP_FILES_DOWNLOAD_ROUTE = {
+  link: 'link',
+  contentUrl: 'content_url',
+  fallback: 'fallback',
+} as const;
+
+/** @internal */
+export type AppFilesDownloadRoute = (typeof APP_FILES_DOWNLOAD_ROUTE)[keyof typeof APP_FILES_DOWNLOAD_ROUTE];
 
 /**
  * @internal
