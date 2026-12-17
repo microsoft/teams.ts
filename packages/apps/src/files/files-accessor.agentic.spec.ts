@@ -6,6 +6,8 @@ import {
 } from '@microsoft/teams.api';
 import { ConsoleLogger } from '@microsoft/teams.common';
 
+import { selectFilesCredential } from '../files-credential';
+
 import { GraphCredential } from './download';
 import { FilesAccessor } from './files-accessor';
 
@@ -94,6 +96,38 @@ describe('FilesAccessor with no downloadUrl', () => {
     expect(files).toHaveLength(1);
   });
 
+  it('skips an attachment with only a downloadUrl on an Agentic User turn, which download() could not open', async () => {
+    const attachment = agenticAttachment({
+      contentUrl: undefined,
+      content: { downloadUrl: 'https://download.example/r.pdf?tempauth=abc', fileType: 'pdf' },
+    });
+
+    expect(await new FilesAccessor(activityWith([attachment]), log, undefined, agenticCredential).list()).toHaveLength(0);
+  });
+
+  it('logs that a skipped attachment on an Agentic User turn has no content URL', async () => {
+    const attachment = agenticAttachment({
+      contentUrl: undefined,
+      content: { downloadUrl: 'https://download.example/r.pdf?tempauth=abc', fileType: 'pdf' },
+    });
+    const debug = jest.spyOn(log, 'debug').mockImplementation(() => {});
+
+    await new FilesAccessor(activityWith([attachment]), log, undefined, agenticCredential).list();
+
+    expect(debug).toHaveBeenCalledWith('skipping file.download.info attachment at index 0; it has no content URL');
+    debug.mockRestore();
+  });
+
+  it('skips an attachment carrying a downloadUrl in a scope an Agentic User turn does not support', async () => {
+    const attachment = agenticAttachment({
+      content: { downloadUrl: 'https://download.example/r.pdf?tempauth=abc', fileType: 'pdf' },
+    });
+
+    expect(
+      await new FilesAccessor(activityWith([attachment], 'meeting'), log, undefined, agenticCredential).list()
+    ).toHaveLength(0);
+  });
+
   it('skips an attachment with neither URL', async () => {
     const attachment = agenticAttachment({ contentUrl: undefined, content: { fileType: 'pdf' } });
 
@@ -146,7 +180,7 @@ describe('FilesAccessor with no downloadUrl', () => {
   });
 
   it('does not open the Graph route when the downloadUrl itself is wrong-typed', async () => {
-    // A declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route
+    // On a turn that isn't an agentic user's, a declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route
     // applies in any scope. Falling to Graph here would resolve a payload already judged malformed, and would do it
     // on whichever identity the turn happens to carry.
     const wrongTypedDownloadUrl = agenticAttachment({
@@ -155,6 +189,41 @@ describe('FilesAccessor with no downloadUrl', () => {
 
     expect(await new FilesAccessor(activityWith([wrongTypedDownloadUrl], 'groupChat'), log).list()).toHaveLength(0);
     expect(await new FilesAccessor(activityWith([wrongTypedDownloadUrl]), log).list()).toHaveLength(0);
+  });
+
+  it('surfaces an attachment whose downloadUrl is wrong-typed on an Agentic User turn', async () => {
+    const wrongTypedDownloadUrl = agenticAttachment({
+      content: { downloadUrl: 42, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
+    } as unknown as Partial<Attachment>);
+
+    expect(
+      await new FilesAccessor(activityWith([wrongTypedDownloadUrl], 'groupChat'), log, undefined, agenticCredential).list()
+    ).toHaveLength(1);
+  });
+
+  it('lists an attachment with only a downloadUrl on an agentic app instance turn, as on 2.2.2', async () => {
+    const instanceCredential: GraphCredential = { ...agenticCredential, agenticAppInstance: true };
+    const attachment = agenticAttachment({
+      contentUrl: undefined,
+      content: { downloadUrl: 'https://download.example/r.pdf?tempauth=abc', fileType: 'pdf' },
+    });
+
+    expect(await new FilesAccessor(activityWith([attachment]), log, undefined, instanceCredential).list()).toHaveLength(1);
+  });
+
+  it('surfaces an attachment for a recipient whose role is agenticUser, as on an agentic user ID turn', async () => {
+    const credential = selectFilesCredential({
+      recipient: { role: 'agenticUser' },
+      getAppGraphToken: async () => null,
+      getAgenticGraphToken: async () => null,
+    });
+    const wrongTypedDownloadUrl = agenticAttachment({
+      content: { downloadUrl: 42, uniqueId: 'odsp-unique-id', fileType: 'pdf' },
+    } as unknown as Partial<Attachment>);
+
+    expect(
+      await new FilesAccessor(activityWith([wrongTypedDownloadUrl], 'groupChat'), log, undefined, credential).list()
+    ).toHaveLength(1);
   });
 
   it('opens the Graph route for content that parsed and declares no downloadUrl', async () => {

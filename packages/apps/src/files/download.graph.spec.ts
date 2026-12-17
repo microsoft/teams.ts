@@ -1,6 +1,14 @@
-import { ConversationType } from '@microsoft/teams.api';
+import https, { createServer as createHttpsServer } from 'https';
+import { type AddressInfo } from 'net';
 
-import { openFileStream, type FileFetch, type GraphCredential } from './download';
+import forge from 'node-forge';
+
+import { ConversationType } from '@microsoft/teams.api';
+import { Client as HttpClient } from '@microsoft/teams.common';
+
+import { selectFilesCredential } from '../files-credential';
+
+import { collectStream, openFileStream, type FileFetch, type GraphCredential } from './download';
 import { FileAccessError, FileCredentialError, FileScopeNotSupportedError, FileUrlExpiredError } from './errors';
 import { encodeSharingUrl } from './graph-share';
 
@@ -9,11 +17,11 @@ const DOWNLOAD_URL = 'https://contoso.sharepoint.com/personal/a/_layouts/15/down
 
 /** Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred. */
 function recordingFetch(responses: Array<{ status: number; body?: string }>) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; headers?: Record<string, string> }> = [];
   let i = 0;
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], headers: init?.headers });
     const next = responses[Math.min(i++, responses.length - 1)];
     return new Response(next.status === 200 ? (next.body ?? 'bytes') : (next.body ?? null), {
       status: next.status,
@@ -26,6 +34,31 @@ function recordingFetch(responses: Array<{ status: number; body?: string }>) {
 
 const appCredential: GraphCredential = { actor: 'app', token: async () => 'app-token' };
 const agenticCredential: GraphCredential = { actor: 'agenticUser', token: async () => 'agent-token' };
+
+/** An HTTPS server on 127.0.0.1 with a self-signed certificate that the default agent trusts until it closes. */
+async function trustedHttpsServer(handler: Parameters<typeof createHttpsServer>[1]): Promise<{ root: string; close: () => void }> {
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.validity.notBefore = new Date(Date.now() - 60_000);
+  cert.validity.notAfter = new Date(Date.now() + 3_600_000);
+  cert.setSubject([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setIssuer([{ name: 'commonName', value: '127.0.0.1' }]);
+  cert.setExtensions([{ name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] }]);
+  cert.sign(keys.privateKey, forge.md.sha256.create());
+  const certPem = forge.pki.certificateToPem(cert);
+  const server = createHttpsServer({ key: forge.pki.privateKeyToPem(keys.privateKey), cert: certPem }, handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const trusted = https.globalAgent.options.ca;
+  https.globalAgent.options.ca = certPem;
+  return {
+    root: `https://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () => {
+      https.globalAgent.options.ca = trusted;
+      server.close();
+    },
+  };
+}
 
 function target(over: Partial<{ scope: ConversationType; downloadUrl: string; contentUrl: string }> = {}) {
   return { scope: 'personal' as ConversationType, ...over };
@@ -40,6 +73,31 @@ describe('graphShare fetch path', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
     expect(opened.contentType).toBe('application/pdf');
+  });
+
+  it('sends a Prefer header on an agentic user\'s Graph read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer agent-token', Prefer: 'useGraphUrl' });
+  });
+
+  it('sends no Prefer header on an app turn\'s Graph read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: appCredential });
+
+    expect(calls[0].headers).toEqual({ Authorization: 'Bearer app-token' });
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+    await openFileStream(target({ downloadUrl: DOWNLOAD_URL }), { fetch });
+
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
 
   it('addresses the sovereign host, with the API version, when the credential carries one', async () => {
@@ -284,14 +342,14 @@ describe('the Graph route outside personal scope', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('keeps the scope error for a file carrying a downloadUrl, even for an Agentic User', async () => {
+  it('keeps the scope error for a file carrying a downloadUrl on an app turn', async () => {
     // Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated outside `personal`.
     const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await expect(
       openFileStream(target({ scope: 'groupChat', downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
         fetch,
-        credential: agenticCredential,
+        credential: appCredential,
       })
     ).rejects.toMatchObject({ constructor: FileScopeNotSupportedError, scope: 'groupChat' });
     expect(calls).toHaveLength(0);
@@ -410,49 +468,126 @@ describe('an expired pre-authorized URL', () => {
 
 });
 
-/**
- * Guards an identity switch that cannot happen yet.
- *
- * The agentic credential is reached only through the "no downloadUrl" arm, and that arm fires for every agent solely
- * because the platform does not send agents a downloadUrl. If that changes, the bytes still arrive and nothing throws,
- * but they are fetched unauthenticated, so the only trace of the identity switch is in someone's audit log. These
- * tests are the only thing keeping the warning alive, since no real activity can reach the branch.
- */
-describe('agentic turn carrying a pre-authorized URL', () => {
-  const logger = () => {
-    const warnings: string[] = [];
-    return {
-      warnings,
-      log: { warn: (m: string) => warnings.push(m), debug: () => {}, info: () => {}, error: () => {} } as any,
-    };
-  };
+describe('a file carrying both a downloadUrl and a contentUrl', () => {
+  it('fails with a credential error, before any request, for a recipient whose role is agenticUser but has no agentic IDs', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
+    const credential = selectFilesCredential({
+      recipient: { role: 'agenticUser' },
+      getAppGraphToken: async () => null,
+      getAgenticGraphToken: async () => null,
+    });
 
-  it('warns that the bytes are not attributed to the agentic user', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+    await expect(
+      openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), { fetch, credential })
+    ).rejects.toMatchObject({ constructor: FileCredentialError, actor: 'agenticUser' });
+    expect(calls).toHaveLength(0);
+  });
+
+  const instanceCredential: GraphCredential = { actor: 'agenticUser', token: async () => undefined, agenticAppInstance: true };
+
+  it('reads a contentUrl-only file in group chat and channel through Graph on an agentic app instance turn, with no Prefer header', async () => {
+    for (const scope of ['groupChat', 'channel'] as ConversationType[]) {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      await openFileStream(target({ scope, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: { ...agenticCredential, agenticAppInstance: true },
+      });
+
+      expect(calls).toEqual([
+        {
+          url: expect.stringContaining(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`),
+          authorization: 'Bearer agent-token',
+          headers: { Authorization: 'Bearer agent-token' },
+        },
+      ]);
+    }
+  });
+
+  it('reads it from the downloadUrl on an agentic app instance turn, without a token or a Prefer header, and never goes to Graph', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
       fetch,
-      credential: agenticCredential,
-      log,
+      credential: instanceCredential,
     });
 
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain('not attributed to the agentic user');
+    expect(calls).toEqual([{ url: DOWNLOAD_URL, authorization: undefined, headers: undefined }]);
   });
 
-  it('stays silent for the app credential, which is the ordinary traditional-bot path', async () => {
-    const { fetch } = recordingFetch([{ status: 200 }]);
-    const { warnings, log } = logger();
+  it('reads it through Graph on an Agentic User turn, in every scope that turn supports, and never requests the downloadUrl', async () => {
+    for (const scope of ['personal', 'groupChat', 'channel'] as ConversationType[]) {
+      const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+      await openFileStream(target({ scope, downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
+        fetch,
+        credential: agenticCredential,
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toContain(`/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`);
+      expect(calls[0].authorization).toBe('Bearer agent-token');
+    }
+  });
+
+  it('reads the downloadUrl directly on an app turn, with no Prefer header', async () => {
+    const { fetch, calls } = recordingFetch([{ status: 200 }]);
 
     await openFileStream(target({ downloadUrl: DOWNLOAD_URL, contentUrl: CONTENT_URL }), {
       fetch,
       credential: appCredential,
-      log,
     });
 
-    expect(warnings).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(DOWNLOAD_URL);
+    expect(calls[0].headers?.['Prefer']).toBeUndefined();
   });
+
+  it('fails on an Agentic User turn when the file has no contentUrl, before any request', async () => {
+    for (const scope of ['personal', 'groupChat', 'channel'] as ConversationType[]) {
+      for (const downloadUrl of [DOWNLOAD_URL, undefined]) {
+        const { fetch, calls } = recordingFetch([{ status: 200 }]);
+
+        await expect(
+          openFileStream(target({ scope, downloadUrl }), { fetch, credential: agenticCredential })
+        ).rejects.toThrow('cannot download file: no content URL is available');
+        expect(calls).toHaveLength(0);
+      }
+    }
+  });
+
+
+  it('keeps the token and the Prefer header when Graph redirects to another Graph address', async () => {
+    const seen: Array<{ url?: string; authorization?: string; prefer?: string }> = [];
+    const graph = await trustedHttpsServer((req, res) => {
+      seen.push({ url: req.url, authorization: req.headers.authorization, prefer: String(req.headers.prefer) });
+      if (req.url?.startsWith('/v1.0/shares/')) {
+        res.writeHead(302, { location: '/v1.0/drives/b!1/items/01/content' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      res.end('bytes');
+    });
+
+    try {
+      const opened = await openFileStream(target({ contentUrl: CONTENT_URL }), {
+        httpClient: new HttpClient(),
+        credential: { ...agenticCredential, baseUrlRoot: graph.root },
+      });
+
+      expect(Buffer.from(await collectStream(opened.stream)).toString()).toBe('bytes');
+      expect(seen).toEqual([
+        { url: `/v1.0/shares/${encodeSharingUrl(CONTENT_URL)}/driveItem/content`, authorization: 'Bearer agent-token', prefer: 'useGraphUrl' },
+        { url: '/v1.0/drives/b!1/items/01/content', authorization: 'Bearer agent-token', prefer: 'useGraphUrl' },
+      ]);
+    } finally {
+      graph.close();
+    }
+  });
+});
+
+describe('a Graph error body', () => {
   it('stops reading an oversized error body instead of buffering it whole', async () => {
     // The limit bounds what is retained, so trimming after the read would still let the whole body be buffered first.
     // A stream is used rather than a string so what the reader consumed is observable: `Response.text()` would drain
@@ -487,5 +622,4 @@ describe('agentic turn carrying a pre-authorized URL', () => {
       openFileStream(target({ contentUrl: CONTENT_URL }), { fetch, credential: agenticCredential })
     ).rejects.toMatchObject({ details: expect.stringMatching(/\.\.\.$/) });
   });
-
 });

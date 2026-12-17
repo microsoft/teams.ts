@@ -39,6 +39,56 @@ describe('selectFilesCredential', () => {
     expect(await credential.token()).toBe('agentic-token');
   });
 
+  it('marks an agentic identity with no agentic user ID as an agentic app instance, and one with an agentic user ID as not', () => {
+    const args = { tenantId: 'tenant-1', getAppGraphToken: async () => null, getAgenticGraphToken: async () => null };
+
+    expect(selectFilesCredential({ ...args, agenticIdentity: { ...AGENTIC, agenticUserId: undefined } })).toMatchObject({
+      actor: 'agenticUser',
+      agenticAppInstance: true,
+    });
+    expect(selectFilesCredential({ ...args, agenticIdentity: AGENTIC }).agenticAppInstance).toBe(false);
+  });
+
+  it('reads as the agentic user for a recipient whose role is agenticUser, failing its token when the agentic IDs are missing', async () => {
+    const args = { tenantId: 'tenant-1', getAppGraphToken: async () => token('app-token'), getAgenticGraphToken: async () => token('agentic-token') };
+
+    for (const role of ['agenticUser', 'AGENTICUSER']) {
+      const credential = selectFilesCredential({ ...args, recipient: { role } });
+
+      expect(credential).toMatchObject({ actor: 'agenticUser', agenticAppInstance: false });
+      await expect(credential.token()).rejects.toThrow('agentic user recipient has no agentic app ID or agentic user ID');
+    }
+  });
+
+  it('reads as the agentic user for a recipient with agentic IDs and no blueprint ID', async () => {
+    const getAgenticGraphToken = jest.fn(async () => token('agentic-token'));
+    const credential = selectFilesCredential({
+      tenantId: 'tenant-1',
+      recipient: { agenticAppId: 'agentic-app-1', agenticUserId: 'agentic-user-1', tenantId: 'tenant-1' },
+      getAppGraphToken: async () => token('app-token'),
+      getAgenticGraphToken,
+    });
+
+    expect(credential).toMatchObject({ actor: 'agenticUser', agenticAppInstance: false });
+    expect(await credential.token()).toBe('agentic-token');
+    expect(getAgenticGraphToken).toHaveBeenCalledWith(
+      { agenticAppBlueprintId: '', agenticAppId: 'agentic-app-1', agenticUserId: 'agentic-user-1', tenantId: 'tenant-1' },
+      'tenant-1'
+    );
+  });
+
+  it('keeps an agentic app instance whose role is not agenticUser as an agentic app instance', () => {
+    const credential = selectFilesCredential({
+      tenantId: 'tenant-1',
+      agenticIdentity: { ...AGENTIC, agenticUserId: undefined },
+      recipient: { agenticAppId: 'agentic-app-1', agenticAppBlueprintId: 'blueprint-1', role: 'agenticAppInstance' },
+      getAppGraphToken: async () => null,
+      getAgenticGraphToken: async () => null,
+    });
+
+    expect(credential).toMatchObject({ actor: 'agenticUser', agenticAppInstance: true });
+  });
+
   it('never falls back to the app token for an agentic identity', async () => {
     // An app token sees a different set than what was shared with the agent, so a silent fallback would 403 on exactly the agent's own files.
     const getAppGraphToken = jest.fn(async () => token('app-token'));

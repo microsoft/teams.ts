@@ -44,7 +44,7 @@ export class FileUrlExpiredError extends FileError {
 /**
  * Raised when file bytes are requested for a conversation scope whose download path is not implemented.
  *
- * `personal` (1:1) files download through either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, and they download only through Graph at this time. `list()` would still surface a pre-authorized `downloadUrl`, but `download()`/`stream()` throws, as it does for any other scope.
+ * `personal` (1:1) files download through either route. In `groupChat` and `channel` the platform delivers file attachments only to an agentic user, and they download only through Graph at this time. On a turn that isn't an agentic user's, `list()` would still surface a pre-authorized `downloadUrl`, but `download()`/`stream()` throws, as it does for any other scope.
  */
 export class FileScopeNotSupportedError extends FileError {
   /** The conversation scope that is not yet fetchable. */

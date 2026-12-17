@@ -276,6 +276,7 @@ export class ActivityProcessor<TPlugin extends IPlugin = IPlugin> {
       // An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given.
       const filesCredential = selectFilesCredential({
         agenticIdentity,
+        recipient: activity.recipient,
         tenantId: extractTenantId(activity),
         graphBaseUrlRoot: this.options.graphBaseUrl,
         getAppGraphToken: (t) => this.options.getAppGraphToken(t),

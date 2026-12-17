@@ -38,6 +38,10 @@ variables:
 # new stable line is cut; see "Bumping Major/Minor Version" in RELEASE.md.
 - name: currentStableBranch
   value: 'release/v2.2'
+# The npm dist-tag a stable build from this branch publishes under. 2.3.x holds 'latest', so this
+# line publishes under its own tag.
+- name: stableNpmTag
+  value: 'release-2.2'
 
 resources:
   repositories:
@@ -183,14 +187,15 @@ extends:
               if ($sourceBranch -ne $stableBranch) {
                 throw "Refusing to publish stable $version from '$sourceBranch': only '$stableBranch' may move the 'latest' npm dist-tag. If this is the new stable line, update the 'currentStableBranch' pipeline variable. Otherwise this line is closed - ship the fix forward on the current stable line (see RELEASE.md)."
               }
-              Write-Host "Using 'latest' npm tag"
-              Write-Host "##vso[task.setvariable variable=NpmTag;isOutput=true]latest"
+              Write-Host "Using '$env:STABLE_NPM_TAG' npm tag"
+              Write-Host "##vso[task.setvariable variable=NpmTag;isOutput=true]$env:STABLE_NPM_TAG"
             }
           displayName: 'Stamp package versions (nbgv)'
           name: versionStep
           env:
             PublicRelease: 'true'
             CURRENT_STABLE_BRANCH: $(currentStableBranch)
+            STABLE_NPM_TAG: $(stableNpmTag)
           target:
             container: host
 
