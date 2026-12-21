@@ -31,14 +31,14 @@
   },
   "devDependencies": {
     "@microsoft/teams.config": "*",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
     "dotenv": "^18.0.10",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.5",
     "tsup": "^8.4.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   }
 }

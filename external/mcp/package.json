@@ -46,9 +46,9 @@
   "devDependencies": {
     "@microsoft/teams.config": "*",
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "jest": "^30.5.2",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.5",
     "ts-jest": "^29.4.15",
     "typescript": "^5.4.5"
   }

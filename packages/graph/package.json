@@ -35,16 +35,16 @@
   },
   "dependencies": {
     "@microsoft/teams.common": "*",
-    "qs": "^6.17.1"
+    "qs": "^6.17.2"
   },
   "devDependencies": {
     "@microsoft/teams.config": "*",
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/qs": "^6.15.1",
     "cross-env": "^10.1.0",
     "jest": "^30.5.2",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.5",
     "ts-jest": "^29.4.15",
     "tsup": "^8.4.0",
     "typescript": "^5.4.5"

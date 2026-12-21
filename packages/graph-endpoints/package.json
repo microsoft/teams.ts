@@ -52,7 +52,7 @@
   },
   "devDependencies": {
     "@microsoft/teams.graph-tools": "*",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.5",
     "tsup": "^8.4.0",
     "typescript": "^5.4.5"
   },
