@@ -91,7 +91,7 @@ describe('getInjectedUrl', () => {
 
     const result = getInjectedUrl(url, params, data);
 
-    expect(result).toBe('/users?select=id%2CdisplayName%2Cmail');
+    expect(result).toBe('/users?select=id,displayName,mail');
   });
 
   it('should ignore header parameters in URL generation', () => {
