@@ -1,4 +1,8 @@
+import { createServer, type AddressInfo } from 'net';
+import { inspect } from 'util';
+
 import { ConversationType } from '@microsoft/teams.api';
+import { Client as HttpClient } from '@microsoft/teams.common';
 
 import { isUnderServiceUrl, openFileStream, type BotApiCredential, type FileFetch } from './download';
 import { FileError, InlineImageAccessError, InlineImageTransformationError } from './errors';
@@ -14,10 +18,10 @@ const WEBP = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x4
 const UNKNOWN = new Uint8Array([0x42, 0x4d, 0, 0, 0, 0]);
 
 function recordingFetch(response: { status: number; body?: BodyInit | null; contentType?: string }) {
-  const calls: Array<{ url: string; authorization?: string }> = [];
+  const calls: Array<{ url: string; authorization?: string; prefer?: string }> = [];
 
   const fetch: FileFetch = async (url, init) => {
-    calls.push({ url, authorization: init?.headers?.['Authorization'] });
+    calls.push({ url, authorization: init?.headers?.['Authorization'], prefer: init?.headers?.['Prefer'] });
     return new Response(response.body ?? null, {
       status: response.status,
       headers: response.contentType ? { 'content-type': response.contentType } : {},
@@ -54,6 +58,7 @@ describe('inline image download', () => {
     await inlineFile(fetch, { scope: 'channel' }).download();
 
     expect(calls).toEqual([{ url: CONTENT_URL, authorization: 'Bearer bot-api-token' }]);
+    expect(calls[0].prefer).toBeUndefined();
   });
 
   it.each([
@@ -194,6 +199,26 @@ describe('inline image destination', () => {
 });
 
 describe('inline image download errors', () => {
+  it('keeps the Bot API token out of the HTTP client\'s own error when the request gets no response', async () => {
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const serviceUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+    try {
+      const error = await openFileStream(
+        { scope: 'personal' as ConversationType, attachmentStyle: 'inlineImage', contentUrl: `${serviceUrl}v3/attachments/a1/views/original` },
+        { httpClient: new HttpClient(), botApiCredential: { ...botApi, serviceUrl } }
+      ).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ isAxiosError: true, code: 'ECONNRESET' });
+      expect(inspect(error, { depth: null })).not.toContain('bot-api-token');
+      expect(JSON.stringify(error)).not.toContain('bot-api-token');
+      expect(JSON.stringify((error as { toJSON: () => unknown }).toJSON())).not.toContain('bot-api-token');
+    } finally {
+      server.close();
+    }
+  });
+
   const TRANSFORMATION_BODY = JSON.stringify({
     error: { code: 'TransformationFailed', message: 'Failed to transform the image' },
   });
