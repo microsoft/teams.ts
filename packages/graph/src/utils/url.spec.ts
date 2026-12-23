@@ -91,7 +91,19 @@ describe('getInjectedUrl', () => {
 
     const result = getInjectedUrl(url, params, data);
 
-    expect(result).toBe('/users?select=id%2CdisplayName%2Cmail');
+    expect(result).toBe('/users?select=id,displayName,mail');
+  });
+
+  it('should keep commas inside an array value encoded in comma format', () => {
+    const url = '/users';
+    const params: ParamDefs = { query: ['select'] };
+    const data = {
+      select: ['id', 'a,b', 'mail'],
+    };
+
+    const result = getInjectedUrl(url, params, data);
+
+    expect(result).toBe('/users?select=id,a%2Cb,mail');
   });
 
   it('should ignore header parameters in URL generation', () => {

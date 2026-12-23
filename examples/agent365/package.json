@@ -26,10 +26,10 @@
   },
   "devDependencies": {
     "@microsoft/teams.config": "*",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "dotenv": "^18.0.10",
-    "rimraf": "^6.1.4",
-    "tsx": "^4.23.15",
+    "rimraf": "^6.1.5",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5"
   }
 }

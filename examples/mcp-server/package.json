@@ -33,13 +33,13 @@
   },
   "devDependencies": {
     "@microsoft/teams.config": "*",
-    "@modelcontextprotocol/inspector": "^2.18.0",
+    "@modelcontextprotocol/inspector": "^2.19.0",
     "@types/express": "^5.0.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "dotenv": "^18.0.10",
     "env-cmd": "latest",
-    "rimraf": "^6.1.4",
-    "tsx": "^4.23.15",
+    "rimraf": "^6.1.5",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5"
   }
 }
