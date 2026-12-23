@@ -208,7 +208,7 @@ export class FilesAccessor implements IFilesAccessor {
     const name = attachment.name;
     const actor = this.credential?.actor;
 
-    // On an agentic user's turn a file is read through Graph via its `contentUrl`, so it is listed only where `isAgenticUserScopeSupported` allows: the dispatcher applies the same check, so a listed handle cannot then fail at `download()` on scope. Content that failed to parse is skipped: it is a broken attachment, and resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+    // On an agentic user's turn a file is read through Graph and needs a `contentUrl`, so it is listed only where `isAgenticUserScopeSupported` allows: the dispatcher applies the same check, so a listed handle cannot then fail at `download()` on scope. Content that failed to parse is skipped: it is a broken attachment, and resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
     //
     // On any other turn a file is read from its `downloadUrl`, so it is listed only when it has one.
     const hasLocator = Boolean(downloadUrl || contentUrl);

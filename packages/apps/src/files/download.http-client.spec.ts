@@ -1,6 +1,9 @@
+import { createServer as createHttpServer } from 'http';
+import { type AddressInfo } from 'net';
 import { Readable } from 'stream';
+import { inspect } from 'util';
 
-import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios';
+import { type AxiosResponse, type InternalAxiosRequestConfig, isCancel } from 'axios';
 
 import { FILE_DOWNLOAD_INFO_CONTENT_TYPE, type IMessageActivity, MessageActivity } from '@microsoft/teams.api';
 import {
@@ -12,7 +15,7 @@ import {
   type RequestConfig,
 } from '@microsoft/teams.common';
 
-import { type GraphCredential, type SharePointCredential } from './download';
+import { openFileStream, type GraphCredential, type SharePointCredential } from './download';
 import { FileUrlExpiredError } from './errors';
 import { FilesAccessor } from './files-accessor';
 import { encodeSharingUrl } from './graph-share';
@@ -173,6 +176,18 @@ describe('file download via HttpClient', () => {
     });
   });
 
+  it('keeps the service\'s text out of a download URL read\'s error', async () => {
+    const transport = new CapturingTransport(404, '{"error":{"code":"itemNotFound","message":"Service-side text."}}', {
+      'content-type': 'application/json',
+    });
+    const client = new HttpClient({ middlewares: [transport] });
+
+    const error = await fileWith(client).download().catch((err: unknown) => err);
+
+    expect(error).toMatchObject({ name: 'FileDownloadError', details: undefined });
+    expect((error as Error).message).not.toContain('Service-side text');
+  });
+
   it('prefers an explicitly injected fetch over the client', async () => {
     const transport = new CapturingTransport(200, 'from client');
     const client = new HttpClient({ middlewares: [transport] });
@@ -318,6 +333,16 @@ describe('file download via HttpClient', () => {
     expect(transport.requests).toHaveLength(1);
     expect(transport.lastRequest.url).toContain(`/shares/${encodeSharingUrl(contentUrl)}/driveItem/content`);
     expect(String(transport.header('Authorization'))).toContain('agent-token');
+    expect(transport.header('Prefer')).toBe('redeemSharingLink, useGraphUrl');
+  });
+
+  it('sends no Prefer header on a bot\'s download URL read', async () => {
+    const transport = new CapturingTransport(200, 'hi');
+    const client = new HttpClient({ middlewares: [transport] });
+
+    await fileWith(client).download();
+
+    expect(transport.header('Prefer')).toBeUndefined();
   });
 
   describe('redirect safety', () => {
@@ -378,6 +403,19 @@ describe('file download via HttpClient', () => {
       expect(redirect.headers).not.toHaveProperty('authorization');
     });
 
+    it('keeps other headers, such as Prefer, on a redirect to another host', async () => {
+      const beforeRedirect = await capturedBeforeRedirect();
+      const redirect = {
+        protocol: 'https:',
+        host: 'storage.example',
+        headers: { Authorization: 'test-credential', Prefer: 'redeemSharingLink, useGraphUrl' },
+      };
+
+      beforeRedirect(redirect);
+
+      expect(redirect.headers).toEqual({ Prefer: 'redeemSharingLink, useGraphUrl' });
+    });
+
     it('keeps Authorization on a redirect that stays on the original host', async () => {
       const beforeRedirect = await capturedBeforeRedirect();
       const redirect = { protocol: 'https:', host: originalHost.toUpperCase(), headers: { Authorization: 'test-credential' } };
@@ -386,5 +424,115 @@ describe('file download via HttpClient', () => {
 
       expect(redirect.headers.Authorization).toBe('test-credential');
     });
+  });
+});
+
+describe('an agentic user\'s link read that falls back, through the HTTP client', () => {
+  const LINK = 'https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12';
+  const CONTENT_URL = 'https://contoso.sharepoint.com/personal/a/Documents/report.pdf';
+  const linkPath = `/v1.0/shares/${encodeSharingUrl(LINK)}/driveItem/content`;
+  const agentic: GraphCredential = { actor: 'agenticUser', token: async () => 'agent-token' };
+  const target = { scope: 'personal' as const, downloadUrl: LINK, contentUrl: CONTENT_URL };
+
+  /** A client that answers the link read with a 403 and the contentUrl read with `second`, recording each call and when a body is released. */
+  function fallbackClient(second: () => Promise<unknown>) {
+    const events: string[] = [];
+    const client = {
+      get: async (url: string) => {
+        const isLink = url.endsWith(linkPath);
+        events.push(isLink ? 'get link' : 'get contentUrl');
+        if (!isLink) {
+          return second();
+        }
+
+        const data = Readable.from([Buffer.from('{"error":{"code":"accessDenied"}}')]);
+        data.on('close', () => events.push('released link'));
+        return { status: 403, statusText: 'Forbidden', data, headers: { 'content-type': 'application/json' } };
+      },
+    } as unknown as HttpClient;
+    return { client, events };
+  }
+
+  const ok = async () => ({ status: 200, statusText: 'OK', data: Readable.from([Buffer.from('bytes')]), headers: {} });
+
+  it('releases the link read\'s body before the contentUrl request', async () => {
+    const { client, events } = fallbackClient(ok);
+
+    await openFileStream(target, { httpClient: client, credential: agentic });
+
+    expect(events.indexOf('released link')).toBeGreaterThan(-1);
+    expect(events.indexOf('released link')).toBeLessThan(events.indexOf('get contentUrl'));
+  });
+
+  it('throws the client\'s own error, unchanged, when the contentUrl read is refused a redirect', async () => {
+    const refused = new Error('cannot download file: a redirect destination must use https, got "http://storage.example".');
+    const { client } = fallbackClient(async () => {
+      throw refused;
+    });
+
+    const error = await openFileStream(target, { httpClient: client, credential: agentic }).catch((err: unknown) => err);
+
+    expect(error).toBe(refused);
+    expect(refused.message).not.toContain('sharing link');
+    expect(refused.cause).toBeUndefined();
+  });
+
+  it('surfaces a cancel while the link\'s error body is read, without falling back', async () => {
+    const controller = new AbortController();
+    const { client, events } = fallbackClient(ok);
+    const get = client.get.bind(client);
+    (client as unknown as { get: unknown }).get = async (url: string, config: unknown) => {
+      const response = await get(url, config as never);
+      controller.abort();
+      return response;
+    };
+
+    const error = await openFileStream(target, { httpClient: client, credential: agentic, signal: controller.signal }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+    expect(events).not.toContain('get contentUrl');
+  });
+
+  it('surfaces a cancel during the contentUrl read as itself', async () => {
+    const controller = new AbortController();
+    const { client } = fallbackClient(async () => {
+      controller.abort();
+      return { status: 403, statusText: 'Forbidden', data: Readable.from([Buffer.from('{"error":{"code":"accessDenied"}}')]), headers: { 'content-type': 'application/json' } };
+    });
+
+    const error = await openFileStream(target, { httpClient: client, credential: agentic, signal: controller.signal }).catch((err: unknown) => err);
+
+    expect(isCancel(error)).toBe(true);
+    expect((error as Error).cause).toBeUndefined();
+  });
+
+  it('prints neither the token nor either address when the contentUrl read gets no response', async () => {
+    const server = createHttpServer((req, res) => {
+      if (req.url === linkPath) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end('{"error":{"code":"accessDenied"}}');
+        return;
+      }
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const error = await openFileStream(target, {
+        httpClient: new HttpClient(),
+        credential: { ...agentic, baseUrlRoot: root },
+      }).catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ isAxiosError: true });
+      for (const printed of [JSON.stringify(error), inspect(error, { depth: null }), JSON.stringify((error as { toJSON: () => unknown }).toJSON())]) {
+        expect(printed).not.toContain('agent-token');
+        expect(printed).not.toContain(encodeSharingUrl(LINK));
+        expect(printed).not.toContain(encodeSharingUrl(CONTENT_URL));
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });
