@@ -355,7 +355,10 @@ export class HttpStream implements IStreamer {
 },
       getDelay: (err) => {
         if (!isAxiosError(err) || err.response?.status !== 429) return null;
-        const header = err.response.headers?.['retry-after'];
+        const headers = err.response.headers;
+const header = typeof headers?.get === 'function'
+  ? headers.get('retry-after')
+  : Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'retry-after')?.[1];
         if (header === undefined || header === null) return null;
         const raw = String(header).trim();
         if (raw === '') return null;
@@ -365,9 +368,15 @@ export class HttpStream implements IStreamer {
           return seconds * 1000;
         }
         // HTTP-date
-        const date = Date.parse(raw);
-        if (Number.isFinite(date)) return Math.max(0, date - Date.now());
-        return null;
+        // HTTP-date is UTC, even in the legacy asctime form without a zone.
+const imfFixdate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const rfc850Date = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const asctimeDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+const isAsctime = asctimeDate.test(raw);
+if (!isAsctime && !imfFixdate.test(raw) && !rfc850Date.test(raw)) return null;
+const date = Date.parse(isAsctime ? `${raw} GMT` : raw);
+if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+return null;
       },
     });
   } catch (err) {
