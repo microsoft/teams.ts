@@ -349,17 +349,23 @@ export class HttpStream implements IStreamer {
       logger: this._logger,
       nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
       shouldRetry: (err) => {
-        // 400 on a request that already has an id is not retried
-        if (isAxiosError(err) && err.response?.status === 400) return false;
-        return true;
-      },
+  // 400 on a request that already has an id is not retried
+  const status = (err as { response?: { status?: number } } | null | undefined)?.response?.status;
+  return status !== 400;
+},
       getDelay: (err) => {
         if (!isAxiosError(err) || err.response?.status !== 429) return null;
         const header = err.response.headers?.['retry-after'];
-        if (header === undefined) return null;
-        const seconds = Number(header);
-        if (Number.isFinite(seconds)) return seconds * 1000;
-        const date = Date.parse(header);
+        if (header === undefined || header === null) return null;
+        const raw = String(header).trim();
+        if (raw === '') return null;
+        // non-negative integer seconds
+        if (/^\d+$/.test(raw)) {
+          const seconds = Number(raw);
+          return seconds * 1000;
+        }
+        // HTTP-date
+        const date = Date.parse(raw);
         if (Number.isFinite(date)) return Math.max(0, date - Date.now());
         return null;
       },

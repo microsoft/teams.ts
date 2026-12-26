@@ -33,6 +33,10 @@ export async function retry<T = any>(factory: () => Promise<T>, options?: RetryO
     if (max > 1) {
       const override = options?.getDelay?.(err, max) ?? null;
       const wait = override ?? delay;
+      if (override !== null && (!Number.isFinite(override) || override > 2_147_483_647)) {
+        log?.debug('retry delay is outside the supported timer range, not retrying');
+        throw err;
+      }
       log?.debug(`delaying ${wait}ms...`);
       await new Promise((resolve) => setTimeout(resolve, wait));
       return retry(factory, {
