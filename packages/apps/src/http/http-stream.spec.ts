@@ -269,7 +269,7 @@ describe('HttpStream', () => {
         });
       }
 
-      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(status === 403 ? 2 : 6);
+      expect(client.conversations.createReplyChainActivity).toHaveBeenCalledTimes(status === 400 || status === 403 ? 2 : 6);
       expect(client.conversations.createReplyChainActivity).toHaveBeenLastCalledWith(
         'chat-id', chain.replyChainId, expect.objectContaining({ type: 'message', id: 'stream-1', text: 'Answer' })
       );

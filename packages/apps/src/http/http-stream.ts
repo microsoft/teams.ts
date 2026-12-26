@@ -333,27 +333,41 @@ export class HttpStream implements IStreamer {
    * @param activity ActivityParams to send.
    */
   protected async sendWithRetry(activity: ActivityParams) {
-    const cycle = this._requestCycles.get(activity) ?? this._cycle;
-    this._requestCycles.set(activity, cycle);
-    let failure: { error: unknown } | undefined;
-    try {
-      return await promises.retry(async () => {
-        // Once the request's cycle is retired or finished, stop retrying and report the last failure.
-        if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
-        try {
-          return await this.send(activity);
-        } catch (error) {
-          failure = { error };
-          throw cycle === this._cycle ? error : new CycleEndedError(error);
-        }
-      }, {
-        logger: this._logger,
-        nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
-      });
-    } catch (err) {
-      throw err instanceof CycleEndedError ? err.failure : err;
-    }
+  const cycle = this._requestCycles.get(activity) ?? this._cycle;
+  this._requestCycles.set(activity, cycle);
+  let failure: { error: unknown } | undefined;
+  try {
+    return await promises.retry(async () => {
+      if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
+      try {
+        return await this.send(activity);
+      } catch (error) {
+        failure = { error };
+        throw cycle === this._cycle ? error : new CycleEndedError(error);
+      }
+    }, {
+      logger: this._logger,
+      nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
+      shouldRetry: (err) => {
+        // 400 on a request that already has an id is not retried
+        if (isAxiosError(err) && err.response?.status === 400) return false;
+        return true;
+      },
+      getDelay: (err) => {
+        if (!isAxiosError(err) || err.response?.status !== 429) return null;
+        const header = err.response.headers?.['retry-after'];
+        if (header === undefined) return null;
+        const seconds = Number(header);
+        if (Number.isFinite(seconds)) return seconds * 1000;
+        const date = Date.parse(header);
+        if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+        return null;
+      },
+    });
+  } catch (err) {
+    throw err instanceof CycleEndedError ? err.failure : err;
   }
+}
 
   /**
    * Send the buffered content as a plain final message.

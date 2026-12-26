@@ -1,27 +1,14 @@
 import { ILogger } from '@microsoft/teams.common';
 
 export type RetryOptions = {
-  /**
-   * the max number of attempts
-   * @default 5
-   */
   readonly max?: number;
-
-  /**
-   * the delay in ms per retry
-   * @default 500ms
-   */
   readonly delay?: number;
-
-  /**
-   * the logger to use
-   */
   readonly logger?: ILogger;
-
-  /**
-   * errors that should not be retried
-   */
   readonly nonRetryable?: ReadonlyArray<new (...args: any[]) => Error>;
+  /** return a delay in ms to override the default backoff, or null to use default */
+  readonly getDelay?: (err: unknown, attempt: number) => number | null;
+  /** return false to stop retrying this error */
+  readonly shouldRetry?: (err: unknown, attempt: number) => boolean;
 };
 
 export async function retry<T = any>(factory: () => Promise<T>, options?: RetryOptions) {
@@ -38,15 +25,23 @@ export async function retry<T = any>(factory: () => Promise<T>, options?: RetryO
       throw err;
     }
 
+    if (options?.shouldRetry && !options.shouldRetry(err, max)) {
+      log?.debug('shouldRetry returned false, not retrying');
+      throw err;
+    }
+
     if (max > 1) {
-      log?.debug(`delaying ${delay}ms...`);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      log?.debug('retrying...');
+      const override = options?.getDelay?.(err, max) ?? null;
+      const wait = override ?? delay;
+      log?.debug(`delaying ${wait}ms...`);
+      await new Promise((resolve) => setTimeout(resolve, wait));
       return retry(factory, {
         max: max - 1,
-        delay: delay * 2,
+        delay: override !== null ? delay : delay * 2,
         logger: options?.logger,
         nonRetryable,
+        getDelay: options?.getDelay,
+        shouldRetry: options?.shouldRetry,
       });
     }
 
