@@ -333,27 +333,56 @@ export class HttpStream implements IStreamer {
    * @param activity ActivityParams to send.
    */
   protected async sendWithRetry(activity: ActivityParams) {
-    const cycle = this._requestCycles.get(activity) ?? this._cycle;
-    this._requestCycles.set(activity, cycle);
-    let failure: { error: unknown } | undefined;
-    try {
-      return await promises.retry(async () => {
-        // Once the request's cycle is retired or finished, stop retrying and report the last failure.
-        if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
-        try {
-          return await this.send(activity);
-        } catch (error) {
-          failure = { error };
-          throw cycle === this._cycle ? error : new CycleEndedError(error);
+  const cycle = this._requestCycles.get(activity) ?? this._cycle;
+  this._requestCycles.set(activity, cycle);
+  let failure: { error: unknown } | undefined;
+  try {
+    return await promises.retry(async () => {
+      if (failure && cycle !== this._cycle) throw new CycleEndedError(failure.error);
+      try {
+        return await this.send(activity);
+      } catch (error) {
+        failure = { error };
+        throw cycle === this._cycle ? error : new CycleEndedError(error);
+      }
+    }, {
+      logger: this._logger,
+      nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
+      shouldRetry: (err) => {
+  // 400 on a request that already has an id is not retried
+  const status = (err as { response?: { status?: number } } | null | undefined)?.response?.status;
+  return status !== 400;
+},
+      getDelay: (err) => {
+        if (!isAxiosError(err) || err.response?.status !== 429) return null;
+        const headers = err.response.headers;
+const header = typeof headers?.get === 'function'
+  ? headers.get('retry-after')
+  : Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'retry-after')?.[1];
+        if (header === undefined || header === null) return null;
+        const raw = String(header).trim();
+        if (raw === '') return null;
+        // non-negative integer seconds
+        if (/^\d+$/.test(raw)) {
+          const seconds = Number(raw);
+          return seconds * 1000;
         }
-      }, {
-        logger: this._logger,
-        nonRetryable: [TerminalStreamError, PlanConflictStreamError, CycleEndedError],
-      });
-    } catch (err) {
-      throw err instanceof CycleEndedError ? err.failure : err;
-    }
+        // HTTP-date
+        // HTTP-date is UTC, even in the legacy asctime form without a zone.
+const imfFixdate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const rfc850Date = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const asctimeDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+const isAsctime = asctimeDate.test(raw);
+if (!isAsctime && !imfFixdate.test(raw) && !rfc850Date.test(raw)) return null;
+const date = Date.parse(isAsctime ? `${raw} GMT` : raw);
+if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+return null;
+      },
+    });
+  } catch (err) {
+    throw err instanceof CycleEndedError ? err.failure : err;
   }
+}
 
   /**
    * Send the buffered content as a plain final message.
